@@ -194,6 +194,17 @@ html, body {
 
 .playlists-wrap { flex: 1; min-height: 0; }
 .playlist-scroll { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.playlist-row { position: relative; }
+.playlist-row .nav-btn { padding-right: 34px; }
+.playlist-more {
+  position: absolute; right: 4px; top: 4px;
+  width: 27px; height: 27px; border: 0; border-radius: 7px;
+  padding: 0; background: transparent; color: var(--text-2);
+  font-size: 18px; line-height: 1; cursor: pointer;
+}
+.playlist-more:hover, .playlist-more:focus-visible {
+  background: rgba(255, 255, 255, 0.12); color: #fff;
+}
 
 /* Account Card in Sidebar Bottom */
 .account-dock { margin-top: auto; padding-top: 6px; display: flex; flex-direction: column; gap: 7px; }

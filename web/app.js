@@ -524,6 +524,8 @@ function renderSidebar() {
   const plBox = $("playlistList");
   plBox.innerHTML = "";
   state.playlists.forEach((pl) => {
+    const row = document.createElement("div");
+    row.className = "playlist-row";
     const btn = document.createElement("button");
     btn.className = `nav-btn${state.view === pl.id ? " active" : ""}`;
     btn.innerHTML = `
@@ -532,7 +534,18 @@ function renderSidebar() {
       <em>${pl.trackIds.length}</em>
     `;
     btn.onclick = () => switchView(pl.id);
-    plBox.appendChild(btn);
+    btn.title = pl.name;
+    const more = document.createElement("button");
+    more.className = "playlist-more";
+    more.textContent = "⋯";
+    more.title = "歌单操作";
+    more.setAttribute("aria-label", `${pl.name}（${pl.trackIds.length} 首）的歌单操作`);
+    more.onclick = (e) => {
+      e.stopPropagation();
+      openPlaylistMenu(more, pl);
+    };
+    row.append(btn, more);
+    plBox.appendChild(row);
   });
 }
 
@@ -1861,8 +1874,38 @@ async function quickResolveAndPlay(raw) {
 }
 
 // Context Menu
+function openPlaylistMenu(anchor, pl) {
+  const menu = $("ctxMenu");
+  if (menu.style.display !== "none" && menu.dataset.playlist === pl.id) {
+    menu.style.display = "none";
+    return;
+  }
+  menu.dataset.playlist = pl.id;
+  menu.innerHTML = `
+    <button class="ctx-item" data-cmd="open">打开歌单</button>
+    <button class="ctx-item danger" data-cmd="delete">删除歌单</button>
+  `;
+  const rect = anchor.getBoundingClientRect();
+  menu.style.display = "flex";
+  menu.style.left = `${Math.max(8, rect.right - menu.offsetWidth)}px`;
+  menu.style.top = `${rect.bottom + menu.offsetHeight + 12 > innerHeight
+    ? rect.top - menu.offsetHeight - 4 : rect.bottom + 4}px`;
+  menu.onclick = (e) => {
+    const cmd = e.target.closest("button")?.dataset.cmd;
+    if (!cmd) return;
+    menu.style.display = "none";
+    if (cmd === "open") switchView(pl.id);
+    if (cmd === "delete") deletePlaylist(pl);
+  };
+  menu.querySelector("button").focus({ preventScroll: true });
+}
+$("playlistList").addEventListener("scroll", () => {
+  if ($("ctxMenu").dataset.playlist) $("ctxMenu").style.display = "none";
+});
+
 function openTrackContextMenu(e, track) {
   const menu = $("ctxMenu");
+  delete menu.dataset.playlist;
   const plItems = state.playlists.map((p) => `<button class="ctx-item" data-addpl="${p.id}">加入歌单：${escapeHtml(p.name)}</button>`).join("");
   const inPl = state.view.startsWith("pl_") ? state.view : null;
   menu.innerHTML = `
@@ -2346,13 +2389,19 @@ $("heroShuffleBtn").onclick = () => {
   updatePlayModeUI();
   playTrackFromList(l, Math.floor(Math.random() * l.length));
 };
-$("heroDeletePlaylistBtn").onclick = async () => {
-  if (!state.view.startsWith("pl_")) return;
-  await api(`/api/playlists/${state.view}`, { method: "DELETE" });
-  state.view = "all";
-  await loadLibrary();
+async function deletePlaylist(pl) {
+  if (!pl || !window.confirm(`确定删除歌单「${pl.name}」（${pl.trackIds.length} 首）吗？\n曲库中的歌曲会保留。`)) return;
+  try {
+    await api(`/api/playlists/${pl.id}`, { method: "DELETE" });
+  } catch (err) {
+    return showToast(`删除失败：${err.message}`);
+  }
+  state.playlists = state.playlists.filter((p) => p.id !== pl.id);
+  if (state.view === pl.id) state.view = "all";
+  renderAll();
   showToast("已删除歌单");
-};
+}
+$("heroDeletePlaylistBtn").onclick = () => deletePlaylist(state.playlists.find((p) => p.id === state.view));
 
 $("newPlaylistBtn").onclick = () => {
   $("playlistModal").style.display = "grid";
@@ -2523,6 +2572,10 @@ $("sheetEditTitleBtn").onclick = () => {
 window.addEventListener("keydown", (e) => {
   const tag = (e.target.tagName || "").toLowerCase();
   if (tag === "input" || tag === "textarea") return;
+  if (e.key === "Escape" && $("ctxMenu").style.display !== "none") {
+    $("ctxMenu").style.display = "none";
+    return;
+  }
   if (e.key === "Escape" && state.sheetOpen) { state.sheetOpen = false; renderSheet(); return; }
   if (e.code === "Space") { e.preventDefault(); togglePlayPause(); }
   else if (e.code === "ArrowRight" && e.altKey) { e.preventDefault(); playNext(true); }
