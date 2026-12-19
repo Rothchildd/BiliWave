@@ -486,6 +486,11 @@ function renderAccountCard() {
   }
 }
 
+function getPlaylistTracks(pl) {
+  const map = new Map(state.tracks.map((t) => [t.id, t]));
+  return pl.trackIds.map((id) => map.get(id)).filter(Boolean);
+}
+
 function getVisibleTracks() {
   let list = [];
   if (state.view === "all") list = state.tracks;
@@ -493,10 +498,7 @@ function getVisibleTracks() {
   else if (state.view === "cached") list = state.tracks.filter((t) => t.cached);
   else if (state.view.startsWith("pl_")) {
     const pl = state.playlists.find((p) => p.id === state.view);
-    if (pl) {
-      const map = new Map(state.tracks.map((t) => [t.id, t]));
-      list = pl.trackIds.map((id) => map.get(id)).filter(Boolean);
-    }
+    if (pl) list = getPlaylistTracks(pl);
   }
 
   const q = state.search.trim().toLowerCase();
@@ -524,8 +526,6 @@ function renderSidebar() {
   const plBox = $("playlistList");
   plBox.innerHTML = "";
   state.playlists.forEach((pl) => {
-    const row = document.createElement("div");
-    row.className = "playlist-row";
     const btn = document.createElement("button");
     btn.className = `nav-btn${state.view === pl.id ? " active" : ""}`;
     btn.innerHTML = `
@@ -533,19 +533,12 @@ function renderSidebar() {
       <span>${escapeHtml(pl.name)}</span>
       <em>${pl.trackIds.length}</em>
     `;
-    btn.onclick = () => switchView(pl.id);
     btn.title = pl.name;
-    const more = document.createElement("button");
-    more.className = "playlist-more";
-    more.textContent = "⋯";
-    more.title = "歌单操作";
-    more.setAttribute("aria-label", `${pl.name}（${pl.trackIds.length} 首）的歌单操作`);
-    more.onclick = (e) => {
+    btn.onclick = (e) => {
       e.stopPropagation();
-      openPlaylistMenu(more, pl);
+      openPlaylistMenu(btn, pl);
     };
-    row.append(btn, more);
-    plBox.appendChild(row);
+    plBox.appendChild(btn);
   });
 }
 
@@ -1881,21 +1874,41 @@ function openPlaylistMenu(anchor, pl) {
     return;
   }
   menu.dataset.playlist = pl.id;
+  const tracks = getPlaylistTracks(pl);
+  const disabled = tracks.length ? "" : "disabled";
   menu.innerHTML = `
     <button class="ctx-item" data-cmd="open">打开歌单</button>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" data-cmd="sequence" ${disabled}>顺序播放</button>
+    <button class="ctx-item" data-cmd="shuffle" ${disabled}>随机播放</button>
+    <button class="ctx-item" data-cmd="enqueue" ${disabled}>加入播放队列</button>
+    <div class="ctx-sep"></div>
+    <button class="ctx-item" data-cmd="rename">重命名</button>
     <button class="ctx-item danger" data-cmd="delete">删除歌单</button>
   `;
   const rect = anchor.getBoundingClientRect();
   menu.style.display = "flex";
-  menu.style.left = `${Math.max(8, rect.right - menu.offsetWidth)}px`;
-  menu.style.top = `${rect.bottom + menu.offsetHeight + 12 > innerHeight
-    ? rect.top - menu.offsetHeight - 4 : rect.bottom + 4}px`;
+  menu.style.left = `${Math.min(rect.right + 6, innerWidth - menu.offsetWidth - 8)}px`;
+  menu.style.top = `${Math.min(rect.top, innerHeight - menu.offsetHeight - 8)}px`;
   menu.onclick = (e) => {
     const cmd = e.target.closest("button")?.dataset.cmd;
     if (!cmd) return;
     menu.style.display = "none";
-    if (cmd === "open") switchView(pl.id);
-    if (cmd === "delete") deletePlaylist(pl);
+    if (cmd === "open") return switchView(pl.id);
+    if (cmd === "rename") return openPlaylistEditor(pl);
+    if (cmd === "delete") return deletePlaylist(pl);
+    if (!tracks.length) return;
+    if (cmd === "enqueue") {
+      if (!state.queue.length) return playTrackFromList(tracks, 0);
+      state.queue = state.queue.concat(tracks);
+      renderSheet();
+      return showToast(`已将 ${tracks.length} 首歌曲加入队列末尾`);
+    }
+    if (cmd === "sequence" || cmd === "shuffle") {
+      saveSettings({ playMode: cmd });
+      updatePlayModeUI();
+      playTrackFromList(tracks, cmd === "shuffle" ? Math.floor(Math.random() * tracks.length) : 0);
+    }
   };
   menu.querySelector("button").focus({ preventScroll: true });
 }
@@ -2403,28 +2416,52 @@ async function deletePlaylist(pl) {
 }
 $("heroDeletePlaylistBtn").onclick = () => deletePlaylist(state.playlists.find((p) => p.id === state.view));
 
-$("newPlaylistBtn").onclick = () => {
+let editingPlaylistId = null;
+function openPlaylistEditor(pl = null) {
+  editingPlaylistId = pl?.id ?? null;
+  $("playlistModal").querySelector("h3").textContent = pl ? "重命名歌单" : "新建歌单";
+  $("confirmPlaylistBtn").textContent = pl ? "保存" : "创建";
   $("playlistModal").style.display = "grid";
-  $("newPlaylistNameInput").value = "";
-  setTimeout(() => $("newPlaylistNameInput").focus(), 40);
-};
+  const input = $("newPlaylistNameInput");
+  input.value = pl?.name ?? "";
+  input.focus();
+  input.select();
+}
+$("newPlaylistBtn").onclick = () => openPlaylistEditor();
 const closePl = () => ($("playlistModal").style.display = "none");
 $("closePlaylistModalBtn").onclick = closePl;
 $("cancelPlaylistBtn").onclick = closePl;
 $("confirmPlaylistBtn").onclick = async () => {
   const name = $("newPlaylistNameInput").value.trim();
-  if (!name) return;
-  const data = await api("/api/playlists", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name }),
-  });
-  closePl();
-  await loadLibrary();
-  switchView(data.playlist.id);
-  showToast(`已创建歌单：${name}`);
+  if (!name) return showToast("歌单名不能为空");
+  const id = editingPlaylistId;
+  $("confirmPlaylistBtn").disabled = true;
+  try {
+    const data = await api(id ? `/api/playlists/${id}` : "/api/playlists", {
+      method: id ? "PATCH" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    closePl();
+    if (id) {
+      state.playlists = state.playlists.map((p) => p.id === id ? data.playlist : p);
+      renderAll();
+      return showToast("已重命名歌单");
+    }
+    await loadLibrary();
+    switchView(data.playlist.id);
+    showToast(`已创建歌单：${name}`);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    $("confirmPlaylistBtn").disabled = false;
+  }
 };
-$("newPlaylistNameInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("confirmPlaylistBtn").click(); });
+$("newPlaylistNameInput").addEventListener("keydown", (e) => {
+  if (e.isComposing) return;
+  if (e.key === "Enter") $("confirmPlaylistBtn").click();
+  if (e.key === "Escape") closePl();
+});
 $("cachePill").onclick = clearAllCache;
 
 // Edit Track Modal Bindings
