@@ -50,6 +50,14 @@ python server.py
 | `M` | 静音切换 |
 | `Ctrl + V` | 全局粘贴 B 站链接直接导入播放 |
 
+## 曲库恢复与测试
+
+曲库保存在 `data/library.json`。程序首次读取已有歌曲的曲库时会创建 `data/library.json.bak`，以后每次保存都会更新这份备份。备份不含登录凭据，恢复后需要重新登录。它用于恢复损坏的文件，不能撤销已保存的删歌操作。
+
+如果主文件损坏，程序会保留一份 `library.corrupt-*.json`，再从有效备份恢复。如果主文件和备份都无法读取，程序会停止写入，避免空曲库覆盖原文件。损坏的原文件可能仍含登录信息，请勿公开分享。
+
+在项目目录执行 `python -m unittest -v` 可运行回归测试。测试使用临时曲库和本地模拟媒体服务。浏览器测试需要额外安装 `python -m pip install playwright`，默认使用本机 Edge。没有 Edge 时先运行 `python -m playwright install chromium`。未安装 Playwright 时，浏览器测试会标为跳过。
+
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源，仅供个人学习与本地听歌使用，请尊重创作者与平台版权。

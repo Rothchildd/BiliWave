@@ -44,6 +44,7 @@ const state = {
   recPage: 1,
   recItems: [],
   recLoading: false,
+  searchLoading: false,
   searchQueryRemote: "",
   searchRemoteOrder: "totalrank",
   searchRemoteItems: [],
@@ -285,6 +286,8 @@ async function loadLibrary() {
   state.playlists = data.playlists || [];
   if (data.settings) Object.assign(state.settings, data.settings);
   if (data.cache) state.cache = data.cache;
+  if (data.notice && data.notice !== state.libraryNotice) showToast(data.notice);
+  state.libraryNotice = data.notice;
 
   audio.volume = state.settings.volume;
   $("volumeSlider").value = state.settings.volume;
@@ -444,9 +447,7 @@ function hotReloadCurrentStream(recovering = false) {
   const shouldPlay = recovering || !audio.paused;
   lastProgressAt = performance.now();
   lastPosition = resumePosition;
-  const qn = Number(state.settings.preferredQn || 0);
-  const hr = state.settings.enableHiRes !== false ? 1 : 0;
-  audio.src = `/api/stream/${tid}?qn=${qn}&hires=${hr}&t=${Date.now()}`;
+  audio.src = streamUrl(tid) + `&t=${Date.now()}`;
   audio.load();
   if (shouldPlay) audio.play().catch(() => {});
   if (!recovering) setTimeout(() => fetchCurrentTrackQualities(tid), 400);
@@ -728,7 +729,7 @@ function renderSheet() {
 
   const card = $("artworkCard");
   const track = state.tracks.find((t) => t.id === state.currentTrackId);
-  const canMv = !!(track && track.source === "bilibili" && state.mvMode);
+  const canMv = !!(state.sheetOpen && track && track.source === "bilibili" && state.mvMode);
   card.classList.toggle("playing", state.isPlaying);
   card.classList.toggle("vinyl", !!state.settings.vinylMode && !canMv);
   card.classList.toggle("mv-mode", canMv);
@@ -740,7 +741,7 @@ function renderSheet() {
     $("npCover").style.display = "block";
     mvVideo.style.display = "none";
     $("mvOverlayBar").style.display = "none";
-    if (!state.sheetOpen || !state.mvMode) stopMvVideoStream();
+    stopMvVideoStream();
   } else {
     $("npCover").style.display = "none";
     mvVideo.style.display = "block";
@@ -806,6 +807,9 @@ function renderSheet() {
   });
 
   // Switch sheet right tab
+  document.querySelectorAll(".seg-btn[data-sheettab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.sheettab === state.sheetTab);
+  });
   $("sheetLyricsPane").style.display = state.sheetTab === "lyrics" ? "flex" : "none";
   $("sheetQueuePane").style.display = state.sheetTab === "queue" ? "flex" : "none";
   $("sheetTrimPane").style.display = state.sheetTab === "trim" ? "flex" : "none";
@@ -859,7 +863,8 @@ function renderAll() {
 
 function renderCardsIntoRecommendGrid(items, loadingText) {
   const grid = $("recommendGrid");
-  if (state.recLoading && !items.length) {
+  const loading = state.view === "bili_search" ? state.searchLoading : state.recLoading;
+  if (loading && !items.length) {
     grid.innerHTML = `<div style="color:var(--text-2);font-size:13.5px;padding:18px 0;">${escapeHtml(loadingText)}</div>`;
     return;
   }
@@ -903,11 +908,13 @@ function renderCardsIntoRecommendGrid(items, loadingText) {
   });
 }
 
+let searchRequest = 0;
 async function searchBilibiliMusic(q, order = state.searchRemoteOrder || "totalrank") {
+  const request = ++searchRequest;
   state.searchQueryRemote = q;
   state.searchRemoteOrder = order;
   state.searchRemoteItems = [];
-  state.recLoading = true;
+  state.searchLoading = true;
   state.view = "bili_search";
   state.sheetOpen = false;
   document.querySelectorAll(".seg-btn[data-searchorder]").forEach((b) => {
@@ -916,12 +923,14 @@ async function searchBilibiliMusic(q, order = state.searchRemoteOrder || "totalr
   renderAll();
   try {
     const data = await api(`/api/search?q=${encodeURIComponent(q)}&page=1&order=${encodeURIComponent(order)}`);
-    state.searchRemoteItems = data.items || [];
+    if (request === searchRequest) state.searchRemoteItems = data.items || [];
   } catch (err) {
-    showToast(err.message);
+    if (request === searchRequest) showToast(err.message);
   } finally {
-    state.recLoading = false;
-    if (state.view === "bili_search") renderStage();
+    if (request === searchRequest) {
+      state.searchLoading = false;
+      if (state.view === "bili_search") renderStage();
+    }
   }
 }
 
@@ -1033,6 +1042,44 @@ function playTrackFromList(list, idx) {
   playQueueIndex(idx);
 }
 
+function playImportedTracks(added) {
+  if (!added.length) return;
+  const visible = getVisibleTracks();
+  const idx = visible.findIndex((t) => t.id === added[0].id);
+  if (idx >= 0) return playTrackFromList(visible, idx);
+  const ids = new Set(added.map((t) => t.id));
+  playTrackFromList([...added, ...visible.filter((t) => !ids.has(t.id))], 0);
+}
+
+function removeFromQueue(tid) {
+  const before = state.queue.slice(0, state.currentIndex).filter((t) => t.id !== tid).length;
+  state.queue = state.queue.filter((t) => t.id !== tid);
+  if (state.currentTrackId !== tid) {
+    if (state.currentIndex >= 0) state.currentIndex = before;
+    return;
+  }
+  const playing = !audio.paused;
+  state.currentTrackId = null;
+  state.currentIndex = before - 1;
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  stopMvVideoStream();
+  state.isPlaying = state.isLoading = false;
+  $("curTimeText").textContent = $("durTimeText").textContent = "0:00";
+  $("progressFill").style.width = $("progressThumb").style.left = "0%";
+  state.lyrics = [];
+  $("lyricsScroll").innerHTML = "";
+  if ("mediaSession" in navigator) navigator.mediaSession.metadata = null;
+  if (playing && state.queue.length) playQueueIndex(before);
+}
+
+function streamUrl(tid) {
+  const qn = Number(state.settings.preferredQn || 0);
+  const hr = state.settings.enableHiRes !== false ? 1 : 0;
+  return `/api/stream/${tid}?qn=${qn}&hires=${hr}${navigator.onLine === false ? "&offline=1" : ""}`;
+}
+
 async function playQueueIndex(idx) {
   if (!state.queue.length) return;
   if (idx < 0) idx = state.queue.length - 1;
@@ -1049,9 +1096,7 @@ async function playQueueIndex(idx) {
   if (state.settings.visualizer || (state.settings.volumeNorm && state.settings.volumeNorm !== "off")) {
     syncAudioProcessing();
   }
-  const qn = Number(state.settings.preferredQn || 0);
-  const hr = state.settings.enableHiRes !== false ? 1 : 0;
-  audio.src = `/api/stream/${track.id}?qn=${qn}&hires=${hr}`;
+  audio.src = streamUrl(track.id);
   audio.load();
   fetchCurrentTrackQualities(track.id);
   loadTrackLyrics(track.id);
@@ -1059,6 +1104,7 @@ async function playQueueIndex(idx) {
 
   try {
     await audio.play();
+    if (track.id !== state.currentTrackId) return;
     state.isPlaying = true;
     state.isLoading = false;
     if (track.trimStart > 0 && audio.currentTime < track.trimStart) {
@@ -1093,6 +1139,7 @@ async function refreshLibraryMeta() {
 
 function togglePlayPause() {
   if (!state.currentTrackId) {
+    if (state.queue.length) return playQueueIndex(state.currentIndex + 1);
     const list = getVisibleTracks();
     if (list.length) playTrackFromList(list, 0);
     return;
@@ -1126,18 +1173,34 @@ function playNext(manual = false) {
 
 function playPrev() {
   if (!state.queue.length) return;
-  if (audio.currentTime > 4) {
-    const track = state.tracks.find((t) => t.id === state.currentTrackId);
-    audio.currentTime = track?.trimStart || 0;
+  const track = state.tracks.find((t) => t.id === state.currentTrackId);
+  const start = track?.trimStart || 0;
+  if (audio.currentTime - start > 4) {
+    audio.currentTime = start;
     return;
   }
   playQueueIndex(state.currentIndex - 1);
 }
 
+// The media element and MV use absolute times. A chapter's controls start at zero.
+function playbackWindow() {
+  const track = state.tracks.find((t) => t.id === state.currentTrackId);
+  const start = track?.isChapter ? track.trimStart || 0 : 0;
+  const end = track?.isChapter && track.trimEnd > start ? track.trimEnd : audio.duration;
+  const duration = Math.max(0, Math.min(end, audio.duration) - start) || 0;
+  const position = Math.min(duration, Math.max(0, audio.currentTime - start));
+  return { start, duration, position };
+}
+
+function seekWithinTrack(seconds) {
+  const { start, duration } = playbackWindow();
+  if (duration) audio.currentTime = start + Math.min(duration, Math.max(0, seconds));
+}
+
 function updateTrimProgressMarkers() {
   const track = state.tracks.find((t) => t.id === state.currentTrackId);
   const dur = audio.duration || track?.duration || 0;
-  if (!track || !dur) {
+  if (!track || !dur || track.isChapter) {
     $("progressTrimLeft").style.width = "0%";
     $("progressTrimRight").style.width = "0%";
     return;
@@ -1212,9 +1275,10 @@ audio.addEventListener("waiting", () => { state.isLoading = !audio.paused; rende
 audio.addEventListener("playing", () => { state.isLoading = false; state.isPlaying = true; renderDock(); });
 audio.addEventListener("loadedmetadata", () => {
   const track = state.tracks.find((t) => t.id === state.currentTrackId);
-  $("durTimeText").textContent = fmtTime(audio.duration);
-  if (track && (!track.duration || Math.abs(track.duration - audio.duration) > 2)) {
-    track.duration = Math.round(audio.duration);
+  const { duration } = playbackWindow();
+  $("durTimeText").textContent = fmtTime(duration);
+  if (track && duration > 0 && Number.isFinite(duration) && (!track.duration || Math.abs(track.duration - duration) > 2)) {
+    track.duration = Math.round(duration);
     api(`/api/tracks/${track.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -1233,14 +1297,15 @@ let isDraggingProgress = false;
 audio.addEventListener("timeupdate", () => {
   if (!audio.duration) return;
   const track = state.tracks.find((t) => t.id === state.currentTrackId);
-  if (track && track.trimEnd > 0 && track.trimEnd > (track.trimStart || 0) + 2) {
+  if (track && track.trimEnd < audio.duration && track.trimEnd > (track.trimStart || 0) + 2) {
     if (audio.currentTime >= track.trimEnd) { playNext(false); return; }
   }
   if (!isDraggingProgress) {
-    const pct = (audio.currentTime / audio.duration) * 100;
+    const { position, duration } = playbackWindow();
+    const pct = duration ? (position / duration) * 100 : 0;
     $("progressFill").style.width = `${pct}%`;
     $("progressThumb").style.left = `${pct}%`;
-    $("curTimeText").textContent = fmtTime(audio.currentTime);
+    $("curTimeText").textContent = fmtTime(position);
   }
   syncLyricsProgress(audio.currentTime);
   updateMediaSessionPosition();
@@ -1260,7 +1325,7 @@ const progressTrack = $("progressTrack");
 function seekByClientX(clientX, apply = true) {
   const rect = progressTrack.getBoundingClientRect();
   const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-  const dur = audio.duration || 0;
+  const { duration: dur } = playbackWindow();
   const target = ratio * dur;
   $("progressTooltip").style.left = `${ratio * 100}%`;
   $("progressTooltip").textContent = fmtTime(target);
@@ -1268,7 +1333,7 @@ function seekByClientX(clientX, apply = true) {
     $("progressFill").style.width = `${ratio * 100}%`;
     $("progressThumb").style.left = `${ratio * 100}%`;
     $("curTimeText").textContent = fmtTime(target);
-    audio.currentTime = target;
+    seekWithinTrack(target);
   }
 }
 progressTrack.addEventListener("mousemove", (e) => seekByClientX(e.clientX, isDraggingProgress));
@@ -1288,6 +1353,7 @@ window.addEventListener("mouseup", () => {
 // ===================== Inline MV Master-Slave Sync Engine =====================
 
 function stopMvVideoStream() {
+  mvVideo.onloadedmetadata = null;
   if (mvVideo.dataset.tid || mvVideo.getAttribute("src")) {
     mvVideo.pause();
     mvVideo.removeAttribute("src");
@@ -1306,13 +1372,14 @@ function ensureMvVideoSynced(track) {
     mvVideo.muted = true;
     mvVideo.src = `/api/video_stream/${track.id}?qn=${qn}`;
     mvVideo.load();
-    mvVideo.addEventListener("loadedmetadata", function syncOnce() {
-      mvVideo.removeEventListener("loadedmetadata", syncOnce);
+    mvVideo.onloadedmetadata = () => {
+      mvVideo.onloadedmetadata = null;
+      if (!state.sheetOpen || !state.mvMode || state.currentTrackId !== track.id) return;
       if (audio.currentTime > 0 && audio.currentTime < (mvVideo.duration || 99999)) {
         mvVideo.currentTime = audio.currentTime;
       }
       if (!audio.paused) mvVideo.play().catch(() => {});
-    });
+    };
   } else if (!audio.paused && mvVideo.paused && mvVideo.readyState >= 2) {
     if (Math.abs(mvVideo.currentTime - audio.currentTime) > 0.3) {
       mvVideo.currentTime = audio.currentTime;
@@ -1535,25 +1602,26 @@ function updateSystemMediaSession(track) {
     navigator.mediaSession.setActionHandler("previoustrack", () => playPrev());
     navigator.mediaSession.setActionHandler("nexttrack", () => playNext(true));
     navigator.mediaSession.setActionHandler("seekto", (d) => {
-      if (d.seekTime != null && isFinite(d.seekTime)) audio.currentTime = d.seekTime;
+      if (d.seekTime != null && isFinite(d.seekTime)) seekWithinTrack(d.seekTime);
     });
     navigator.mediaSession.setActionHandler("seekbackward", (d) => {
-      audio.currentTime = Math.max(0, audio.currentTime - (d.seekOffset || 5));
+      seekWithinTrack(playbackWindow().position - (d.seekOffset || 5));
     });
     navigator.mediaSession.setActionHandler("seekforward", (d) => {
-      audio.currentTime = Math.min(audio.duration || 99999, audio.currentTime + (d.seekOffset || 5));
+      seekWithinTrack(playbackWindow().position + (d.seekOffset || 5));
     });
   } catch (_) {}
 }
 
 function updateMediaSessionPosition() {
   if (!("mediaSession" in navigator) || !audio.duration || !isFinite(audio.duration)) return;
+  const { duration, position } = playbackWindow();
   try {
     navigator.mediaSession.playbackState = audio.paused ? "paused" : "playing";
     navigator.mediaSession.setPositionState({
-      duration: audio.duration,
+      duration,
       playbackRate: audio.playbackRate || 1,
-      position: Math.min(audio.duration, Math.max(0, audio.currentTime || 0)),
+      position,
     });
   } catch (_) {}
 }
@@ -1564,8 +1632,17 @@ let favImportItems = [];
 let favCurrentFolderId = null;
 let favCurrentFolderName = "";
 let favCurrentPage = 1;
+let favRequest = 0;
+
+function updateFavSelectAll() {
+  const count = document.querySelectorAll(".fav-cb:checked").length;
+  $("favSelectAll").checked = count > 0 && count === favImportItems.length;
+  $("favSelectAll").indeterminate = count > 0 && count < favImportItems.length;
+}
+$("favItemsList").addEventListener("change", updateFavSelectAll);
 
 async function openFavImportModal() {
+  const request = ++favRequest;
   $("favImportModal").style.display = "grid";
   $("favFolderBar").innerHTML = `<span class="sb-desc">正在读取你的 B 站收藏夹…</span>`;
   $("favItemsList").innerHTML = "";
@@ -1574,6 +1651,7 @@ async function openFavImportModal() {
   $("favLoadMoreBtn").style.display = "none";
   try {
     const res = await api("/api/fav/folders");
+    if (request !== favRequest) return;
     const folders = res.folders || [];
     if (!folders.length) {
       $("favFolderBar").innerHTML = `<span class="sb-desc">当前账号下暂无收藏夹</span>`;
@@ -1593,39 +1671,48 @@ async function openFavImportModal() {
     });
     loadFavFolderItems(folders[0].id, folders[0].title, 1, false);
   } catch (err) {
+    if (request !== favRequest) return;
     $("favFolderBar").innerHTML = `<span class="sb-desc" style="color:#ff697a;">${escapeHtml(err.message)}</span>`;
   }
 }
 
 async function loadFavFolderItems(fid, name, page = 1, append = false) {
+  const request = ++favRequest;
   favCurrentFolderId = fid;
   favCurrentFolderName = name;
-  favCurrentPage = page;
-  if (!append) favImportItems = [];
+  const listEl = $("favItemsList");
+  $("favLoadMoreBtn").disabled = true;
+  if (!append) {
+    favImportItems = [];
+    listEl.innerHTML = "";
+    $("favItemsHead").style.display = $("favConfirmBtn").style.display = $("favLoadMoreBtn").style.display = "none";
+  }
   try {
     const res = await api(`/api/fav/items?media_id=${fid}&page=${page}`);
+    if (request !== favRequest) return;
+    favCurrentPage = page;
     const newItems = res.items || [];
-    favImportItems = append ? favImportItems.concat(newItems) : newItems;
+    const offset = favImportItems.length;
+    favImportItems.push(...newItems);
     $("favItemsHead").style.display = favImportItems.length ? "flex" : "none";
     $("favConfirmBtn").style.display = favImportItems.length ? "inline-flex" : "none";
     $("favLoadMoreBtn").style.display = res.hasMore ? "inline-flex" : "none";
     $("favItemsCount").textContent = favImportItems.length;
-    $("favSelectAll").checked = true;
-
-    const listEl = $("favItemsList");
-    listEl.innerHTML = "";
-    favImportItems.forEach((it, i) => {
+    newItems.forEach((it, i) => {
       const row = document.createElement("label");
       row.className = "rp-part-item";
       row.innerHTML = `
-        <input type="checkbox" class="fav-cb" data-idx="${i}" checked />
+        <input type="checkbox" class="fav-cb" data-idx="${offset + i}" checked />
         <span class="p-title">${escapeHtml(it.title)}</span>
         <span class="p-dur">${fmtTime(it.duration)}</span>
       `;
       listEl.appendChild(row);
     });
+    updateFavSelectAll();
   } catch (err) {
-    showToast(err.message);
+    if (request === favRequest) showToast(err.message);
+  } finally {
+    if (request === favRequest) $("favLoadMoreBtn").disabled = false;
   }
 }
 
@@ -1731,11 +1818,15 @@ async function saveTrackTrim(startSec, endSec) {
   if (!track) return showToast("请先播放一首曲目");
   track.trimStart = Math.max(0, Number(startSec.toFixed(1)));
   track.trimEnd = Math.max(0, Number(endSec.toFixed(1)));
-  await api(`/api/tracks/${track.id}`, {
+  const result = await api(`/api/tracks/${track.id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ trimStart: track.trimStart, trimEnd: track.trimEnd }),
+    body: JSON.stringify({ trimStart: track.trimStart, trimEnd: track.trimEnd,
+      ...(track.isChapter && audio.duration ? { duration: Math.round(playbackWindow().duration) } : {}) }),
   });
+  track.duration = result.track.duration;
+  state.queue.forEach((t) => { if (t.id === track.id) Object.assign(t, track); });
+  if (state.currentTrackId === track.id) $("durTimeText").textContent = fmtTime(playbackWindow().duration);
   renderAll();
   showToast("已保存掐头去尾区间");
 }
@@ -1835,9 +1926,7 @@ async function confirmImportResolved() {
   showToast(`已导入 ${data.added.length} 首曲目`);
   if (data.added.length) {
     if (data.playlist) switchView(data.playlist.id);
-    const list = getVisibleTracks();
-    const idx = list.findIndex((t) => t.id === data.added[0].id);
-    playTrackFromList(list, idx >= 0 ? idx : 0);
+    playImportedTracks(data.added);
   }
 }
 
@@ -1858,9 +1947,7 @@ async function quickResolveAndPlay(raw) {
     });
     await loadLibrary();
     showToast(`已添加：${data.added[0].title}`);
-    const list = getVisibleTracks();
-    const idx = list.findIndex((t) => t.id === data.added[0].id);
-    playTrackFromList(list, idx >= 0 ? idx : 0);
+    playImportedTracks(data.added);
   } catch (err) {
     showToast(err.message);
   }
@@ -1961,6 +2048,7 @@ function openTrackContextMenu(e, track) {
         const idx = list.findIndex((x) => x.id === track.id);
         await playTrackFromList(list, idx >= 0 ? idx : 0);
       }
+      state.sheetTab = "trim";
       state.sheetOpen = true;
       renderSheet();
     } else if (cmd === "split") {
@@ -1985,7 +2073,7 @@ function openTrackContextMenu(e, track) {
       showToast("已从歌单移出");
     } else if (cmd === "delete") {
       await api(`/api/tracks/${track.id}`, { method: "DELETE" });
-      if (state.currentTrackId === track.id) { audio.pause(); state.currentTrackId = null; }
+      removeFromQueue(track.id);
       await loadLibrary();
       showToast("已删除曲目");
     }
@@ -2291,15 +2379,14 @@ $("confirmAddUpBtn").onclick = async () => {
 $("addUpInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("confirmAddUpBtn").click(); });
 $("settingsClearCacheBtn").onclick = async () => {
   await clearAllCache();
-  $("settingsCacheDesc").textContent = "当前已缓存 0 首（0 MB）";
+  $("settingsCacheDesc").textContent = `当前已缓存 ${state.cache.cachedCount} 首（${fmtBytes(state.cache.cachedBytes)}）`;
 };
 
 async function clearAllCache() {
-  if (!state.cache.cachedBytes) return showToast("当前暂无离线音频缓存");
   const data = await api("/api/cache/clear", { method: "POST" });
   state.cache = data.cache;
   await loadLibrary();
-  showToast("已清理全部离线音频缓存");
+  showToast(state.cache.cachedCount ? "部分缓存正在使用，暂时无法清理" : "已清理全部离线音频缓存");
 }
 
 function updatePlayModeUI() {
@@ -2490,7 +2577,6 @@ $("smartExtractTrackBtn").onclick = () => {
 // Sheet Right Tabs & Lyrics Controls
 document.querySelectorAll(".seg-btn[data-sheettab]").forEach((btn) => {
   btn.onclick = () => {
-    document.querySelectorAll(".seg-btn[data-sheettab]").forEach((b) => b.classList.toggle("active", b === btn));
     state.sheetTab = btn.dataset.sheettab;
     renderSheet();
     if (state.sheetTab === "lyrics") syncLyricsProgress(audio.currentTime || 0, true);
@@ -2617,8 +2703,8 @@ window.addEventListener("keydown", (e) => {
   if (e.code === "Space") { e.preventDefault(); togglePlayPause(); }
   else if (e.code === "ArrowRight" && e.altKey) { e.preventDefault(); playNext(true); }
   else if (e.code === "ArrowLeft" && e.altKey) { e.preventDefault(); playPrev(); }
-  else if (e.code === "ArrowRight" && audio.duration) audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
-  else if (e.code === "ArrowLeft" && audio.duration) audio.currentTime = Math.max(0, audio.currentTime - 5);
+  else if (e.code === "ArrowRight" && audio.duration) seekWithinTrack(playbackWindow().position + 5);
+  else if (e.code === "ArrowLeft" && audio.duration) seekWithinTrack(playbackWindow().position - 5);
   else if (e.code === "ArrowUp") { e.preventDefault(); const v = Math.min(1, audio.volume + 0.05); audio.volume = v; $("volumeSlider").value = v; saveSettings({ volume: v }); }
   else if (e.code === "ArrowDown") { e.preventDefault(); const v = Math.max(0, audio.volume - 0.05); audio.volume = v; $("volumeSlider").value = v; saveSettings({ volume: v }); }
   else if (e.key.toLowerCase() === "f") toggleSheet();
@@ -2673,4 +2759,8 @@ window.addEventListener("paste", (e) => {
   });
 })();
 
-loadLibrary().then(() => startVisualizerLoop());
+loadLibrary().then(() => startVisualizerLoop()).catch((err) => {
+  $("heroTitle").textContent = "无法读取曲库";
+  $("heroSub").textContent = err.message;
+  window.alert(err.message);
+});

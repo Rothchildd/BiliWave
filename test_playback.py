@@ -6,11 +6,12 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-import server
+from test_support import isolated_server
 
 
 class PlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.server = isolated_server(self)
         self.ranges = []
         self.data = bytes(range(256)) * 512
         self.mode = "disconnect"
@@ -21,13 +22,13 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.cdn.close)
         proxy = web.Application()
         proxy.router.add_get("/", self.proxy)
-        proxy.on_cleanup.append(server.on_cleanup)
+        proxy.on_cleanup.append(self.server.on_cleanup)
         self.client = TestClient(TestServer(proxy))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
     async def proxy(self, request):
-        return await server.proxy_media(request, self.cdn.make_url("/"), {}, "audio/mp4")
+        return await self.server.proxy_media(request, self.cdn.make_url("/"), {}, "audio/mp4")
 
     async def media(self, request):
         self.ranges.append(request.headers.get("Range"))
@@ -63,17 +64,16 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reject_ignored_range(self):
         self.mode = "ignore"
-        server.stream_url_cache["test"] = {"url": self.cdn.make_url("/")}
-        self.addCleanup(server.stream_url_cache.pop, "test", None)
+        self.server.stream_url_cache["test"] = {"url": self.cdn.make_url("/")}
         async with self.client.get("/", headers={"Range": "bytes=123-99999"}) as r:
             with self.assertRaises(aiohttp.ClientPayloadError):
                 await asyncio.wait_for(r.read(), 4)
         self.assertEqual(len(self.ranges), 2)
-        self.assertNotIn("test", server.stream_url_cache)
+        self.assertNotIn("test", self.server.stream_url_cache)
 
     async def test_idle_timeout_resumes(self):
         self.mode = "idle"
-        with patch.object(server, "MEDIA_TIMEOUT", aiohttp.ClientTimeout(sock_read=0.2)):
+        with patch.object(self.server, "MEDIA_TIMEOUT", aiohttp.ClientTimeout(sock_read=0.2)):
             await self.test_resume_seek()
 
     async def test_continuous_stream_over_30_seconds(self):

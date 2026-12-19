@@ -74,12 +74,20 @@ DEFAULT_PRIORITY_UPS = [
 ]
 
 
+PRIVATE_SETTINGS = {"sessdata", "biliJct", "buvid3", "dedeUserId"}
+
+
 class LibraryStore:
     """Thread/async-safe JSON persistence for tracks, playlists and preferences."""
 
     def __init__(self, path: Path):
         self.path = path
+        self.backup = path.with_name(path.name + ".bak")
+        self.load_error = ""
+        self.recovery_notice = ""
         self.data: Dict[str, Any] = self._load()
+        if not self.load_error and not self.backup.exists() and self.data["tracks"]:
+            self._save_backup()
 
     def _default(self) -> Dict[str, Any]:
         return {
@@ -104,33 +112,59 @@ class LibraryStore:
             },
         }
 
+    def _read(self, path: Path) -> Dict[str, Any]:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("settings", {}), dict):
+            raise ValueError("曲库格式错误")
+        for field in ("tracks", "playlists"):
+            entries = loaded.get(field)
+            if not isinstance(entries, list) or any(
+                not isinstance(item, dict) or not item.get("id") for item in entries
+            ):
+                raise ValueError(f"无效的曲库字段 {field}")
+        if any(not isinstance(pl.get("trackIds"), list) for pl in loaded["playlists"]):
+            raise ValueError("歌单曲目列表格式错误")
+        loaded["settings"] = {**self._default()["settings"], **loaded.get("settings", {})}
+        for track in loaded["tracks"]:
+            update_chapter_duration(track)
+        return loaded
+
     def _load(self) -> Dict[str, Any]:
-        if not self.path.exists():
+        if not self.path.exists() and not self.backup.exists():
             data = self._default()
             self._write(data)
             return data
         try:
-            with self.path.open("r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            base = self._default()
-            base.update(loaded)
-            if "settings" in loaded:
-                s = self._default()["settings"]
-                s.update(loaded["settings"])
-                if not s.get("priorityUps"):
-                    s["priorityUps"] = [dict(u) for u in DEFAULT_PRIORITY_UPS]
-                base["settings"] = s
-            return base
-        except Exception:
-            return self._default()
+            return self._read(self.path)
+        except (ValueError, TypeError, OSError):
+            try:
+                data = self._read(self.backup)
+                if self.path.exists():
+                    damaged = self.path.with_suffix(f".corrupt-{time.time_ns()}.json")
+                    shutil.copyfile(self.path, damaged)
+                self._write(data)
+                self.recovery_notice = "已从备份恢复曲库，B 站账号需重新登录。"
+                return data
+            except (ValueError, TypeError, OSError):
+                self.load_error = "曲库读取失败，已停止写入。请检查 data/library.json 和备份后重启。"
+                return self._default()
 
-    def _write(self, data: Dict[str, Any]) -> None:
-        tmp = self.path.with_suffix(".tmp")
+    def _write(self, data: Dict[str, Any], path: Optional[Path] = None) -> None:
+        path = path or self.path
+        tmp = path.with_name(path.name + ".tmp")
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        tmp.replace(self.path)
+        tmp.replace(path)
+
+    def _save_backup(self) -> None:
+        # Keep a recoverable copy of the latest library without duplicating login cookies.
+        settings = {k: v for k, v in self.data["settings"].items() if k not in PRIVATE_SETTINGS and k != "user"}
+        self._write({**self.data, "settings": settings}, self.backup)
 
     def save(self) -> None:
+        if self.load_error:
+            raise RuntimeError(self.load_error)
+        self._save_backup()
         self._write(self.data)
 
     def get_track(self, track_id: str) -> Optional[Dict[str, Any]]:
@@ -138,6 +172,14 @@ class LibraryStore:
             if t["id"] == track_id:
                 return t
         return None
+
+
+def update_chapter_duration(track: Dict[str, Any]) -> None:
+    if track.get("isChapter"):
+        start = float(track.get("trimStart") or 0)
+        end = float(track.get("trimEnd") or 0)
+        if end > start:
+            track["duration"] = max(1, round(end - start))
 
 
 store = LibraryStore(LIBRARY_FILE)
@@ -148,6 +190,8 @@ http_session: Optional[aiohttp.ClientSession] = None
 wbi_cache: Dict[str, Any] = {"key": None, "ts": 0.0}
 stream_url_cache: Dict[str, Dict[str, Any]] = {}
 caching_tasks: Dict[str, asyncio.Task] = {}
+cache_generation = 0
+AUDIO_EXTENSIONS = (".hires.m4a", ".m4a", ".mp3", ".flac", ".wav", ".ogg", ".webm", ".aac")
 
 
 async def get_http() -> aiohttp.ClientSession:
@@ -158,12 +202,16 @@ async def get_http() -> aiohttp.ClientSession:
     return http_session
 
 
-def get_cached_audio_path(track_id: str, cache_key: Optional[str] = None) -> Optional[Path]:
-    keys = [track_id]
-    if cache_key:
-        keys.append(cache_key)
-    for k in keys:
-        for ext in (".hires.m4a", ".m4a", ".mp3", ".flac", ".wav", ".ogg", ".webm", ".aac"):
+def audio_key(track: Dict[str, Any]) -> str:
+    return track.get("cacheKey") or track["id"]
+
+
+def get_cached_audio_path(track_id: str, cache_key: Optional[str] = None, prefer_hires: bool = True) -> Optional[Path]:
+    # Older builds also saved whole compilations under the individual chapter IDs.
+    keys = [cache_key, track_id] if cache_key and cache_key != track_id else [track_id]
+    extensions = AUDIO_EXTENSIONS if prefer_hires else AUDIO_EXTENSIONS[1:] + AUDIO_EXTENSIONS[:1]
+    for ext in extensions:
+        for k in keys:
             p = CACHE_AUDIO_DIR / f"{k}{ext}"
             if p.exists() and p.stat().st_size > 4096:
                 return p
@@ -229,7 +277,8 @@ def enrich_track(t: Dict[str, Any]) -> Dict[str, Any]:
         item["cached"] = lp.exists()
     else:
         item["cached"] = get_cached_audio_path(t["id"], t.get("cacheKey")) is not None
-    item["caching"] = t["id"] in caching_tasks and not caching_tasks[t["id"]].done()
+    task = caching_tasks.get(audio_key(t))
+    item["caching"] = bool(task and not task.done())
     item["coverProxy"] = f"/api/cover/{t['id']}" if t.get("cover") else ""
     return item
 
@@ -606,12 +655,12 @@ async def resolve_via_ytdlp(url: str) -> Dict[str, Any]:
 
 
 async def background_cache_audio(track: Dict[str, Any], audio_url: str, ext: str = ".m4a") -> None:
-    tid = track["id"]
-    if get_cached_audio_path(tid) is not None:
-        return
+    tid = audio_key(track)
     target = CACHE_AUDIO_DIR / f"{tid}{ext}"
     part = CACHE_AUDIO_DIR / f"{tid}{ext}.part"
     try:
+        if target.exists() and target.stat().st_size > 4096:
+            return
         sess = await get_http()
         headers = get_bili_request_headers() if track.get("source") == "bilibili" else {"User-Agent": BILI_HEADERS["User-Agent"]}
         async with sess.get(audio_url, headers=headers, timeout=MEDIA_TIMEOUT) as resp:
@@ -623,14 +672,30 @@ async def background_cache_audio(track: Dict[str, Any], audio_url: str, ext: str
         if part.exists() and part.stat().st_size > 4096:
             part.replace(target)
             enforce_cache_limit()
-    except Exception:
-        try:
-            if part.exists():
-                part.unlink()
-        except Exception:
-            pass
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        pass
     finally:
-        caching_tasks.pop(tid, None)
+        if caching_tasks.get(tid) is asyncio.current_task():
+            caching_tasks.pop(tid)
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+async def cancel_cache_tasks(key: Optional[str] = None) -> None:
+    global cache_generation
+    if key is None:
+        # A stream may still be resolving its URL when the user clears the cache.
+        cache_generation += 1
+    pending = {k: task for k, task in caching_tasks.items() if key is None or k == key}
+    for task in pending.values():
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending.values(), return_exceptions=True)
+        for k, task in pending.items():
+            if caching_tasks.get(k) is task:
+                caching_tasks.pop(k)
 
 
 # ===================== HTTP Route Handlers =====================
@@ -1277,16 +1342,19 @@ async def handle_health(request: web.Request) -> web.Response:
     })
 
 
+def public_settings() -> Dict[str, Any]:
+    settings = store.data["settings"]
+    settings_view = {k: v for k, v in settings.items() if k not in PRIVATE_SETTINGS}
+    settings_view["hasCookie"] = bool((settings.get("sessdata") or "").strip())
+    return settings_view
+
+
 async def handle_get_library(request: web.Request) -> web.Response:
-    # Never expose raw SESSDATA to frontend list responses unnecessarily; send masked flag
-    settings_view = dict(store.data["settings"])
-    raw_sess = settings_view.pop("sessdata", "")
-    settings_view.pop("biliJct", None)
-    settings_view["hasCookie"] = bool(raw_sess.strip())
     return web.json_response({
         "tracks": [enrich_track(t) for t in store.data["tracks"]],
         "playlists": store.data["playlists"],
-        "settings": settings_view,
+        "settings": public_settings(),
+        "notice": store.recovery_notice,
         "cache": compute_cache_stats(),
     })
 
@@ -1446,6 +1514,7 @@ async def handle_patch_track(request: web.Request) -> web.Response:
     for field in ("title", "artist", "favorite", "trimStart", "trimEnd", "duration", "playCount", "lyricOffset"):
         if field in body:
             track[field] = body[field]
+    update_chapter_duration(track)
     store.save()
     return web.json_response({"track": enrich_track(track)})
 
@@ -1827,7 +1896,7 @@ async def handle_track_lyrics(request: web.Request) -> web.Response:
                 try:
                     cached = json.loads(fpath.read_text(encoding="utf-8"))
                     if len(cached.get("lines") or []) >= 4 or fpath == custom_file:
-                        cached["offset"] = float(track.get("lyricOffset") or cached.get("offset") or 0.0)
+                        cached["offset"] = float(track.get("lyricOffset", cached.get("offset")) or 0.0)
                         return web.json_response(cached)
                 except Exception:
                     pass
@@ -2224,13 +2293,16 @@ async def handle_delete_track(request: web.Request) -> web.Response:
         pl["trackIds"] = [x for x in pl["trackIds"] if x != tid]
     store.save()
 
-    # Cleanup cached files
-    cp = get_cached_audio_path(tid)
-    if cp:
-        try:
-            cp.unlink()
-        except Exception:
-            pass
+    # Keep shared audio until the last chapter or original track is removed.
+    for key in {tid, audio_key(track)}:
+        if any(audio_key(t) == key for t in store.data["tracks"]):
+            continue
+        await cancel_cache_tasks(key)
+        for ext in AUDIO_EXTENSIONS:
+            try:
+                (CACHE_AUDIO_DIR / f"{key}{ext}").unlink(missing_ok=True)
+            except OSError:
+                pass
     cv = get_cached_cover_path(tid)
     if cv:
         try:
@@ -2295,12 +2367,15 @@ async def handle_settings_patch(request: web.Request) -> web.Response:
         mc = int(body["maxCacheMB"])
         store.data["settings"]["maxCacheMB"] = mc
         store.data["settings"]["autoCache"] = (mc != 0)
+        if mc == 0:
+            await cancel_cache_tasks()
         enforce_cache_limit()
     store.save()
-    return web.json_response({"settings": store.data["settings"], "cache": compute_cache_stats()})
+    return web.json_response({"settings": public_settings(), "cache": compute_cache_stats()})
 
 
 async def handle_cache_clear(request: web.Request) -> web.Response:
+    await cancel_cache_tasks()
     for p in CACHE_AUDIO_DIR.glob("*"):
         try:
             if p.is_file():
@@ -2393,7 +2468,7 @@ def invalidate_media_url(url: str) -> None:
             del stream_url_cache[key]
 
 
-async def proxy_media(request, url, headers, mime, extra_headers=None):
+async def proxy_media(request, url, headers, mime, extra_headers=None, *, cached_fallback=None):
     """Resume interrupted CDN reads within the original browser response."""
     sess = await get_http()
     headers = {**headers, "Accept-Encoding": "identity"}
@@ -2411,6 +2486,9 @@ async def proxy_media(request, url, headers, mime, extra_headers=None):
                 if response is None:
                     if upstream.status in (401, 403, 404, 410) or upstream.status >= 500:
                         invalidate_media_url(url)
+                    if (cached_fallback and upstream.status >= 400 and upstream.status != 416
+                            and cached_fallback.exists()):
+                        return cached_response(cached_fallback)
                     out = {"Access-Control-Allow-Origin": "*", "Accept-Ranges": "bytes", **(extra_headers or {})}
                     for key in ("Content-Length", "Content-Range", "Content-Type"):
                         if key in upstream.headers:
@@ -2481,6 +2559,14 @@ async def handle_video_stream(request: web.Request) -> web.StreamResponse:
         return web.Response(status=502, text=f"Video stream error: {exc}")
 
 
+def cached_response(path: Path) -> web.FileResponse:
+    resp = web.FileResponse(path)
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Content-Type"] = "audio/mp4" if path.suffix == ".m4a" else (mimetypes.guess_type(str(path))[0] or "audio/mp4")
+    resp.headers["X-BiliWave-Cache"] = "HIT"
+    return resp
+
+
 async def handle_stream(request: web.Request) -> web.StreamResponse:
     tid = request.match_info["id"]
     track = store.get_track(tid)
@@ -2501,28 +2587,16 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
     hires_param = request.query.get("hires")
     en_hires = (hires_param == "1") if hires_param is not None else bool((store.data.get("settings") or {}).get("enableHiRes", True))
 
-    # 2. Offline cached audio (only use cache for high/auto tier, or exact match)
+    # 2. Use a compatible cache immediately. Keep other tiers for offline fallback.
+    generation = cache_generation
     use_cache = (target_qn == 0 or target_qn >= 112) and en_hires
-    cached_audio = get_cached_audio_path(tid, track.get("cacheKey")) if use_cache else None
+    cached_audio = get_cached_audio_path(tid, track.get("cacheKey"), prefer_hires=use_cache)
     user_vip = ((store.data.get("settings") or {}).get("user") or {}).get("vipStatus") == 1
-    if cached_audio and track.get("source") == "bilibili" and user_vip and not cached_audio.name.endswith(".hires.m4a"):
-        try:
-            stream_info = await resolve_bilibili_audio_url(track["bvid"], int(track["cid"]), target_qn=target_qn, enable_hires=en_hires)
-            if stream_info.get("ext") == ".hires.m4a":
-                try:
-                    cached_audio.unlink()
-                except Exception:
-                    pass
-                cached_audio = None
-        except Exception:
-            pass
-
     if cached_audio:
-        resp = web.FileResponse(cached_audio)
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Content-Type"] = "audio/mp4" if cached_audio.name.endswith(".m4a") else (mimetypes.guess_type(str(cached_audio))[0] or "audio/mp4")
-        resp.headers["X-BiliWave-Cache"] = "HIT"
-        return resp
+        hires_file = cached_audio.name.endswith(".hires.m4a")
+        compatible = (hires_file or not user_vip) if use_cache else (not hires_file and target_qn not in (16, 32, 64))
+        if compatible or request.query.get("offline") == "1" or track.get("source") != "bilibili":
+            return cached_response(cached_audio)
 
     # 3. Live proxy stream with Range support + silent background cache
     try:
@@ -2533,6 +2607,8 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
                     track["cid"] = view_res["items"][0]["cid"]
                     store.save()
             stream_info = await resolve_bilibili_audio_url(track["bvid"], int(track["cid"]), target_qn=target_qn, enable_hires=en_hires)
+            if cached_audio and use_cache and stream_info["ext"] != ".hires.m4a" and cached_audio.exists():
+                return cached_response(cached_audio)
             audio_url = stream_info["url"]
             default_mime = stream_info["mime"]
             cache_ext = stream_info["ext"]
@@ -2547,15 +2623,19 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
             cache_ext = ".m4a"
             up_headers = {"User-Agent": BILI_HEADERS["User-Agent"]}
 
-        if use_cache and store.data["settings"].get("autoCache", True):
-            if tid not in caching_tasks or caching_tasks[tid].done():
-                caching_tasks[tid] = asyncio.create_task(background_cache_audio(track, audio_url, cache_ext))
+        if (use_cache and store.data["settings"].get("autoCache", True)
+                and generation == cache_generation and store.get_track(tid) is track):
+            key = audio_key(track)
+            if key not in caching_tasks or caching_tasks[key].done():
+                caching_tasks[key] = asyncio.create_task(background_cache_audio(track, audio_url, cache_ext))
 
         return await proxy_media(request, audio_url, up_headers, default_mime, {
             "X-BiliWave-Cache": "MISS",
             "X-BiliWave-Quality": track.get("quality") or "AAC",
-        })
+        }, cached_fallback=cached_audio)
     except Exception as exc:
+        if cached_audio and cached_audio.exists():
+            return cached_response(cached_audio)
         return web.Response(status=502, text=f"Stream error: {exc}")
 
 
@@ -2565,12 +2645,20 @@ async def handle_index(request: web.Request) -> web.FileResponse:
 
 async def on_cleanup(app: web.Application) -> None:
     global http_session
+    await cancel_cache_tasks()
     if http_session and not http_session.closed:
         await http_session.close()
 
 
+@web.middleware
+async def check_library(request, handler):
+    if store.load_error and request.path.startswith("/api/") and request.path != "/api/health":
+        return web.json_response({"error": store.load_error}, status=503)
+    return await handler(request)
+
+
 def create_app() -> web.Application:
-    app = web.Application(client_max_size=1024 * 1024 * 200)
+    app = web.Application(client_max_size=1024 * 1024 * 200, middlewares=[check_library])
     app.on_cleanup.append(on_cleanup)
 
     app.router.add_get("/", handle_index)

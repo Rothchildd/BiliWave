@@ -1,0 +1,221 @@
+import asyncio
+import unittest
+from unittest.mock import AsyncMock
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from test_support import isolated_server
+
+
+class LibraryTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        s = self.s = isolated_server(self)
+        s.store.data["tracks"] = [
+            dict(id=tid, source="bilibili", bvid="BVexample", cid=1, cacheKey="root",
+                 isChapter=tid != "root", title=tid, trimStart=start, trimEnd=end,
+                 duration=3600)
+            for tid, start, end in (("root", 0, 0), ("A", 120, 300), ("B", 300, 500))
+        ]
+        s.store.data["playlists"] = [dict(id="pl_test", name="test", trackIds=["A", "B"])]
+        s.store.save()
+        self.client = TestClient(TestServer(s.create_app()))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def request(self, method, path, **opts):
+        async with self.client.request(method, "/api/" + path, **opts) as response:
+            self.assertEqual(response.status, 200, await response.text())
+            return await response.json()
+
+    async def test_existing_library_gets_backup_before_first_edit(self):
+        s = self.s
+        s.store.backup.unlink()
+        original = s.LIBRARY_FILE.read_bytes()
+        db = s.LibraryStore(s.LIBRARY_FILE)
+        self.assertTrue(db.backup.exists())
+        self.assertEqual(s.LIBRARY_FILE.read_bytes(), original)
+
+    async def test_corrupt_library_restores_tracks_and_playlist(self):
+        s = self.s
+        s.LIBRARY_FILE.write_bytes(b'{"tracks":[')
+        s.store = s.LibraryStore(s.LIBRARY_FILE)
+        data = await self.request("GET", "library")
+        self.assertTrue(data["notice"])
+        self.assertEqual(data["playlists"][0]["trackIds"], ["A", "B"])
+        self.assertEqual(next(s.DATA_DIR.glob("library.corrupt-*.json")).read_bytes(), b'{"tracks":[')
+        await self.request("PATCH", "settings", json={"volume": 0.3})
+        self.assertEqual(len(s.LibraryStore(s.LIBRARY_FILE).data["tracks"]), 3)
+
+    async def test_unrecoverable_library_blocks_writes(self):
+        s = self.s
+        s.LIBRARY_FILE.write_bytes(b'{}')
+        s.store.backup.write_bytes(b'invalid')
+        s.store = s.LibraryStore(s.LIBRARY_FILE)
+        async with self.client.patch("/api/settings", json={"volume": 0.3}) as response:
+            self.assertEqual(response.status, 503)
+        with self.assertRaises(RuntimeError):
+            s.store.save()
+        self.assertEqual(s.LIBRARY_FILE.read_bytes(), b'{}')
+        self.assertEqual(s.store.backup.read_bytes(), b'invalid')
+
+    async def test_settings_and_backup_omit_cookies(self):
+        s = self.s
+        s.store.data["settings"].update(sessdata="dummy-cookie", biliJct="dummy-token")
+        for result in (await self.request("GET", "library"),
+                       await self.request("PATCH", "settings", json={"volume": 0.1})):
+            self.assertTrue(result["settings"]["hasCookie"])
+            self.assertFalse(s.PRIVATE_SETTINGS.intersection(result["settings"]))
+        self.assertNotIn(b"dummy-", s.store.backup.read_bytes())
+        self.assertEqual(s.LibraryStore(s.LIBRARY_FILE).data["settings"]["sessdata"], "dummy-cookie")
+
+    async def test_legacy_chapter_duration_and_metadata_update(self):
+        s = self.s
+        s.store = s.LibraryStore(s.LIBRARY_FILE)
+        self.assertEqual(s.store.get_track("A")["duration"], 180)
+        data = await self.request("PATCH", "tracks/A", json={"duration": 3600})
+        self.assertEqual(data["track"]["duration"], 180)
+        data = await self.request("PATCH", "tracks/A", json={"trimStart": 125})
+        self.assertEqual(data["track"]["duration"], 175)
+        self.assertEqual(s.store.get_track("root")["duration"], 3600)
+
+    async def test_zero_offset_overrides_stale_lyrics_cache(self):
+        await self.request("PATCH", "tracks/A", json={"lyricOffset": 1.5})
+        await self.request("POST", "tracks/A/lyrics", json={"lines": [{"time": 1, "text": "Hi"}], "custom": True})
+        await self.request("PATCH", "tracks/A", json={"lyricOffset": 0})
+        self.assertEqual((await self.request("GET", "tracks/A/lyrics"))["offset"], 0)
+
+    async def test_offline_all_tiers_and_ranges(self):
+        s = self.s
+        s.resolve_bilibili_audio_url = AsyncMock(side_effect=OSError("offline"))
+        for ext in (".m4a", ".hires.m4a"):
+            path = s.CACHE_AUDIO_DIR / ("root" + ext)
+            path.write_bytes(bytes(range(256)) * 32)
+            for query in ("qn=0&hires=0", "qn=80&hires=1", "qn=64&hires=0", "qn=0&hires=1"):
+                async with self.client.get("/api/stream/A?" + query, headers={"Range": "bytes=3-7"}) as r:
+                    self.assertEqual(r.status, 206)
+                    self.assertEqual(await r.read(), bytes(range(3, 8)))
+                    self.assertEqual(r.headers["X-BiliWave-Cache"], "HIT")
+            path.unlink()
+
+    async def test_offline_hint_and_quality_selection(self):
+        s = self.s
+        s.resolve_bilibili_audio_url = AsyncMock(side_effect=AssertionError("unexpected network"))
+        for ext, marker in ((".hires.m4a", b"H"), (".m4a", b"S")):
+            (s.CACHE_AUDIO_DIR / ("root" + ext)).write_bytes(marker * 8192)
+        for query, expected in (("hires=0", b"S"), ("hires=1", b"H"), ("qn=32&offline=1", b"S")):
+            async with self.client.get("/api/stream/A?" + query) as r:
+                self.assertEqual(await r.read(), expected * 8192)
+        s.resolve_bilibili_audio_url.assert_not_awaited()
+
+    async def test_cdn_failure_falls_back_without_discarding_standard_audio(self):
+        s = self.s
+        s.store.data["settings"]["user"] = {"vipStatus": 1}
+        path = s.CACHE_AUDIO_DIR / "root.m4a"
+        path.write_bytes(b"a" * 8192)
+
+        async def unavailable(request):
+            raise web.HTTPServiceUnavailable()
+
+        app = web.Application()
+        app.router.add_get("/", unavailable)
+        async with TestServer(app) as cdn:
+            s.resolve_bilibili_audio_url = AsyncMock(return_value=dict(
+                url=cdn.make_url("/"), mime="audio/mp4", ext=".hires.m4a"))
+            async with self.client.get("/api/stream/A?hires=1") as r:
+                self.assertEqual(r.status, 200)
+                self.assertEqual(await r.read(), path.read_bytes())
+            await asyncio.gather(*s.caching_tasks.values())
+        self.assertEqual(list(s.CACHE_AUDIO_DIR.iterdir()), [path])
+
+    async def test_shared_download_and_last_reference_delete(self):
+        s = self.s
+        hits = []
+
+        async def media(request):
+            hits.append(1)
+            return web.Response(body=b"x" * 8192)
+
+        app = web.Application()
+        app.router.add_get("/", media)
+        async with TestServer(app) as cdn:
+            for tid in ("A", "B"):
+                await s.background_cache_audio(s.store.get_track(tid), cdn.make_url("/"))
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(s.compute_cache_stats()["cachedCount"], 1)
+        for tid in ("root", "A"):
+            await self.request("DELETE", "tracks/" + tid)
+            async with self.client.get("/api/stream/B") as response:
+                self.assertEqual(await response.read(), b"x" * 8192)
+        await self.request("DELETE", "tracks/B")
+        self.assertEqual(s.compute_cache_stats()["cachedCount"], 0)
+
+    async def test_clear_cancels_shared_inflight_download(self):
+        s = self.s
+        started = asyncio.Event()
+
+        async def blocked_download(*args):
+            started.set()
+            await asyncio.Event().wait()
+
+        s.background_cache_audio = AsyncMock(side_effect=blocked_download)
+        s.resolve_bilibili_audio_url = AsyncMock(return_value=dict(url="mock", mime="audio/mp4", ext=".m4a"))
+        s.proxy_media = AsyncMock(side_effect=lambda *a, **kw: web.Response(body=b"ok"))
+        for tid in ("A", "B"):
+            async with self.client.get("/api/stream/" + tid) as response:
+                self.assertEqual(await response.read(), b"ok")
+        await asyncio.wait_for(started.wait(), 2)
+        s.background_cache_audio.assert_awaited_once()
+        task = s.caching_tasks["root"]
+        self.assertTrue(s.enrich_track(s.store.get_track("B"))["caching"])
+        await self.request("POST", "cache/clear")
+        self.assertTrue(task.cancelled())
+        self.assertFalse(s.caching_tasks)
+
+    async def test_clear_during_real_partial_file_write(self):
+        s = self.s
+        release = asyncio.Event()
+
+        async def slow_media(request):
+            response = web.StreamResponse()
+            await response.prepare(request)
+            await response.write(b"x" * 65536)
+            await release.wait()
+            return response
+
+        app = web.Application()
+        app.router.add_get("/", slow_media)
+        async with TestServer(app) as cdn:
+            task = asyncio.create_task(s.background_cache_audio(s.store.get_track("A"), cdn.make_url("/")))
+            s.caching_tasks["root"] = task
+            try:
+                for _ in range(100):
+                    if (s.CACHE_AUDIO_DIR / "root.m4a.part").exists():
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue((s.CACHE_AUDIO_DIR / "root.m4a.part").exists())
+                await self.request("POST", "cache/clear")
+            finally:
+                release.set()
+            self.assertTrue(task.cancelled())
+            self.assertEqual(list(s.CACHE_AUDIO_DIR.iterdir()), [])
+
+    async def test_clear_during_url_resolution(self):
+        s = self.s
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_resolve(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return dict(url="mock", mime="audio/mp4", ext=".m4a")
+
+        s.resolve_bilibili_audio_url = slow_resolve
+        s.background_cache_audio = AsyncMock()
+        s.proxy_media = AsyncMock(return_value=web.Response(body=b"ok"))
+        pending = asyncio.ensure_future(self.client.get("/api/stream/A"))
+        await asyncio.wait_for(started.wait(), 2)
+        await self.request("POST", "cache/clear")
+        release.set()
+        async with await pending as response:
+            self.assertEqual(await response.read(), b"ok")
+        s.background_cache_audio.assert_not_called()
