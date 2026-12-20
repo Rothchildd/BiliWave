@@ -439,8 +439,15 @@ let resumePosition = 0;
 let recoveryAttempts = 0;
 let lastPosition = 0;
 let lastProgressAt = 0;
+let recoveryTimer = null;
+
+function cancelRecovery() {
+  clearTimeout(recoveryTimer);
+  recoveryTimer = null;
+}
 
 function hotReloadCurrentStream(recovering = false) {
+  cancelRecovery();
   const tid = state.currentTrackId;
   if (!tid) return;
   resumePosition = resumePosition || audio.currentTime || 0;
@@ -1059,6 +1066,7 @@ function removeFromQueue(tid) {
     return;
   }
   const playing = !audio.paused;
+  cancelRecovery();
   state.currentTrackId = null;
   state.currentIndex = before - 1;
   audio.pause();
@@ -1088,6 +1096,7 @@ async function playQueueIndex(idx) {
   state.currentIndex = idx;
   const track = state.queue[idx];
   state.currentTrackId = track.id;
+  cancelRecovery();
   resumePosition = recoveryAttempts = lastPosition = 0;
   lastProgressAt = performance.now();
   state.isLoading = true;
@@ -1147,7 +1156,11 @@ function togglePlayPause() {
   if (state.settings.visualizer || (state.settings.volumeNorm && state.settings.volumeNorm !== "off")) {
     syncAudioProcessing();
   }
-  if (audio.error || recoveryAttempts >= 2 && audio.paused) {
+  if (recoveryTimer !== null) {
+    cancelRecovery();
+    state.isLoading = state.isPlaying = false;
+    renderDock();
+  } else if (audio.error || recoveryAttempts >= 2 && audio.paused) {
     recoveryAttempts = 0;
     hotReloadCurrentStream(true);
   } else if (audio.paused) audio.play().catch(() => {});
@@ -1226,7 +1239,7 @@ audio.addEventListener("play", () => {
   renderAll();
 });
 audio.addEventListener("pause", () => {
-  state.isLoading = false;
+  state.isLoading = recoveryTimer !== null;
   state.isPlaying = false;
   if (!mvVideo.paused) mvVideo.pause();
   renderAll();
@@ -1263,8 +1276,17 @@ setInterval(() => {
 
 audio.addEventListener("error", () => {
   if (!audio.error || !state.currentTrackId) return;
-  if (audio.error.code === MediaError.MEDIA_ERR_NETWORK && !audio.paused) {
-    recoverPlayback();
+  // Edge can set paused before dispatching a network error. A failed reload
+  // may then report SRC_NOT_SUPPORTED when the proxy returns HTTP 502.
+  const networkError = audio.error.code === MediaError.MEDIA_ERR_NETWORK;
+  const failedReload = recoveryAttempts > 0 && audio.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+  if ((networkError && state.isPlaying) || failedReload) {
+    if (recoveryAttempts >= 2) return recoverPlayback();
+    resumePosition = resumePosition || audio.currentTime;
+    state.isLoading = true;
+    renderDock();
+    cancelRecovery();
+    recoveryTimer = setTimeout(recoverPlayback, recoveryAttempts ? 7000 : 2000);
   } else {
     state.isPlaying = state.isLoading = false;
     renderDock();
@@ -1598,7 +1620,10 @@ function updateSystemMediaSession(track) {
       artwork: [{ src: artUrl, sizes: "512x512", type: "image/jpeg" }],
     });
     navigator.mediaSession.setActionHandler("play", () => audio.play().catch(() => {}));
-    navigator.mediaSession.setActionHandler("pause", () => audio.pause());
+    navigator.mediaSession.setActionHandler("pause", () => {
+      if (recoveryTimer !== null) togglePlayPause();
+      else audio.pause();
+    });
     navigator.mediaSession.setActionHandler("previoustrack", () => playPrev());
     navigator.mediaSession.setActionHandler("nexttrack", () => playNext(true));
     navigator.mediaSession.setActionHandler("seekto", (d) => {
