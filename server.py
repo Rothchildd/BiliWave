@@ -141,6 +141,9 @@ class LibraryStore:
 
 
 store = LibraryStore(LIBRARY_FILE)
+# Media transfers may outlive the 30s API deadline, especially with browser backpressure.
+MEDIA_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=10)
+
 http_session: Optional[aiohttp.ClientSession] = None
 wbi_cache: Dict[str, Any] = {"key": None, "ts": 0.0}
 stream_url_cache: Dict[str, Dict[str, Any]] = {}
@@ -611,7 +614,7 @@ async def background_cache_audio(track: Dict[str, Any], audio_url: str, ext: str
     try:
         sess = await get_http()
         headers = get_bili_request_headers() if track.get("source") == "bilibili" else {"User-Agent": BILI_HEADERS["User-Agent"]}
-        async with sess.get(audio_url, headers=headers) as resp:
+        async with sess.get(audio_url, headers=headers, timeout=MEDIA_TIMEOUT) as resp:
             if resp.status not in (200, 206):
                 return
             with part.open("wb") as f:
@@ -2383,6 +2386,79 @@ async def handle_track_qualities(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=502)
 
 
+def invalidate_media_url(url: str) -> None:
+    # A browser reload should resolve a fresh CDN address after a failed transfer.
+    for key, info in list(stream_url_cache.items()):
+        if info["url"] == url:
+            del stream_url_cache[key]
+
+
+async def proxy_media(request, url, headers, mime, extra_headers=None):
+    """Resume interrupted CDN reads within the original browser response."""
+    sess = await get_http()
+    headers = {**headers, "Accept-Encoding": "identity"}
+    if "Range" in request.headers:
+        headers["Range"] = request.headers["Range"]
+    response = None
+    offset = 0
+    end = None
+    total = None
+    etag = None
+    for attempt in range(3):
+        try:
+            async with sess.get(url, headers=headers, timeout=MEDIA_TIMEOUT) as upstream:
+                span = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", upstream.headers.get("Content-Range", ""))
+                if response is None:
+                    if upstream.status in (401, 403, 404, 410) or upstream.status >= 500:
+                        invalidate_media_url(url)
+                    out = {"Access-Control-Allow-Origin": "*", "Accept-Ranges": "bytes", **(extra_headers or {})}
+                    for key in ("Content-Length", "Content-Range", "Content-Type"):
+                        if key in upstream.headers:
+                            out[key] = upstream.headers[key]
+                    if not out.get("Content-Type") or "octet-stream" in out["Content-Type"].lower():
+                        out["Content-Type"] = mime
+                    if upstream.status == 206 and span:
+                        offset, end, total = int(span[1]), int(span[2]), span[3]
+                    elif upstream.status == 200 and upstream.content_length is not None:
+                        end = upstream.content_length - 1
+                        total = str(upstream.content_length)
+                    etag = upstream.headers.get("ETag")
+                    if etag and not etag.startswith("W/"):
+                        headers["If-Range"] = etag
+                    response = web.StreamResponse(status=upstream.status, headers=out)
+                    await response.prepare(request)
+                elif (upstream.status != 206 or not span or
+                      (int(span[1]), int(span[2]), span[3]) != (offset, end, total) or
+                      (etag and upstream.headers.get("ETag", etag) != etag)):
+                    # Never append a full file or bytes from a different representation.
+                    break
+
+                async for chunk in upstream.content.iter_chunked(65536):
+                    try:
+                        await response.write(chunk)
+                    except ConnectionError:
+                        return response  # Browser changed tracks or sought elsewhere.
+                    offset += len(chunk)
+                if end is None or offset == end + 1 or request.method == "HEAD":
+                    await response.write_eof()
+                    return response
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            if response is None:
+                invalidate_media_url(url)
+                raise
+        if end is None or offset > end or attempt == 2 or request.transport is None:
+            break
+        headers["Range"] = f"bytes={offset}-{end}"
+        await asyncio.sleep(0.25 * (attempt + 1))
+
+    # Headers are already on the wire. A second HTTP response would corrupt the stream.
+    invalidate_media_url(url)
+    response.force_close()
+    if request.transport is not None:
+        request.transport.close()
+    return response
+
+
 async def handle_video_stream(request: web.Request) -> web.StreamResponse:
     """Range-proxied muted DASH video stream for inline MV playback (never cached to disk)."""
     tid = request.match_info["id"]
@@ -2400,28 +2476,7 @@ async def handle_video_stream(request: web.Request) -> web.StreamResponse:
                 store.save()
         vinfo = await resolve_bilibili_video_url(track["bvid"], int(track["cid"]), target_qn=target_qn)
         up_headers = get_bili_request_headers()
-        if "Range" in request.headers:
-            up_headers["Range"] = request.headers["Range"]
-
-        sess = await get_http()
-        async with sess.get(vinfo["url"], headers=up_headers) as upstream:
-            resp_headers = {
-                "Access-Control-Allow-Origin": "*",
-                "Accept-Ranges": "bytes",
-                "Content-Type": "video/mp4",
-            }
-            for h in ("Content-Length", "Content-Range"):
-                if h in upstream.headers:
-                    resp_headers[h] = upstream.headers[h]
-            response = web.StreamResponse(status=upstream.status, headers=resp_headers)
-            await response.prepare(request)
-            try:
-                async for chunk in upstream.content.iter_chunked(131072):
-                    await response.write(chunk)
-                await response.write_eof()
-            except (ConnectionResetError, asyncio.CancelledError):
-                pass
-            return response
+        return await proxy_media(request, vinfo["url"], up_headers, "video/mp4")
     except Exception as exc:
         return web.Response(status=502, text=f"Video stream error: {exc}")
 
@@ -2496,33 +2551,10 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
             if tid not in caching_tasks or caching_tasks[tid].done():
                 caching_tasks[tid] = asyncio.create_task(background_cache_audio(track, audio_url, cache_ext))
 
-        if "Range" in request.headers:
-            up_headers["Range"] = request.headers["Range"]
-
-        sess = await get_http()
-        async with sess.get(audio_url, headers=up_headers) as upstream:
-            resp_headers = {
-                "Access-Control-Allow-Origin": "*",
-                "Accept-Ranges": "bytes",
-                "X-BiliWave-Cache": "MISS",
-                "X-BiliWave-Quality": track.get("quality") or "AAC",
-            }
-            for h in ("Content-Type", "Content-Length", "Content-Range"):
-                if h in upstream.headers:
-                    resp_headers[h] = upstream.headers[h]
-            ct = resp_headers.get("Content-Type", "")
-            if not ct or "octet-stream" in ct.lower():
-                resp_headers["Content-Type"] = default_mime
-
-            response = web.StreamResponse(status=upstream.status, headers=resp_headers)
-            await response.prepare(request)
-            try:
-                async for chunk in upstream.content.iter_chunked(65536):
-                    await response.write(chunk)
-                await response.write_eof()
-            except (ConnectionResetError, asyncio.CancelledError):
-                pass
-            return response
+        return await proxy_media(request, audio_url, up_headers, default_mime, {
+            "X-BiliWave-Cache": "MISS",
+            "X-BiliWave-Quality": track.get("quality") or "AAC",
+        })
     except Exception as exc:
         return web.Response(status=502, text=f"Stream error: {exc}")
 
