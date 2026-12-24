@@ -448,6 +448,12 @@ QN_LABEL_MAP = {
 }
 
 
+def media_candidates(stream):
+    primary = stream.get("baseUrl") or stream.get("base_url")
+    backups = stream.get("backupUrl") or stream.get("backup_url") or []
+    return list(dict.fromkeys(url for url in [primary, *backups] if url))
+
+
 async def resolve_bilibili_audio_url(bvid: str, cid: int, target_qn: int = 0, enable_hires: bool = True) -> Dict[str, Any]:
     sessdata = (store.data.get("settings") or {}).get("sessdata", "").strip()
     req_qn = target_qn if target_qn > 0 else 127
@@ -508,8 +514,8 @@ async def resolve_bilibili_audio_url(bvid: str, cid: int, target_qn: int = 0, en
             return (prio, -int(a.get("bandwidth", 0)))
         best = sorted(audios, key=rank)[0]
 
-    url = best.get("baseUrl") or best.get("base_url") or (best.get("backupUrl") or [None])[0]
-    if not url:
+    urls = media_candidates(best)
+    if not urls:
         raise ValueError("音频流地址为空")
 
     aid = best.get("id", 0)
@@ -540,7 +546,8 @@ async def resolve_bilibili_audio_url(bvid: str, cid: int, target_qn: int = 0, en
 
     active_qn = int(data_obj.get("quality") or (accept_q[0] if accept_q else 80))
     info = {
-        "url": url,
+        "url": urls[0],
+        "urls": urls,
         "quality": quality_label,
         "bitrate": kbps,
         "ext": ext,
@@ -603,12 +610,13 @@ async def resolve_bilibili_video_url(bvid: str, cid: int, target_qn: int = 0) ->
         return (cr, -int(v.get("bandwidth", 0)))
 
     best = sorted(candidates, key=codec_rank)[0]
-    url = best.get("baseUrl") or best.get("base_url") or (best.get("backupUrl") or [None])[0]
-    if not url:
+    urls = media_candidates(best)
+    if not urls:
         raise ValueError("视频流地址为空")
 
     info = {
-        "url": url,
+        "url": urls[0],
+        "urls": urls,
         "qn": best_qn,
         "codecs": best.get("codecs") or "",
         "ts": time.time(),
@@ -1549,13 +1557,26 @@ def smart_clean_meta(raw_title: str, raw_artist: str) -> tuple:
 def parse_lrc_lines(lrc_text: str, trans_text: str = "") -> List[Dict[str, Any]]:
     ts_re = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 
-    def _parse_map(txt: str) -> List[tuple]:
-        out = []
+    def _parse_map(txt: str) -> dict:
+        out = {}
+        offset = re.search(r"\[offset:\s*([+-]?\d+)\s*\]", txt or "", re.I)
+        advance = int(offset.group(1)) / 1000 if offset else 0
         for line in (txt or "").splitlines():
             matches = list(ts_re.finditer(line))
             if not matches:
                 continue
             content = ts_re.sub("", line).strip()
+            markers = list(re.finditer(r"<(\d{1,3}):(\d{2}(?:\.\d{1,3})?)>", content))
+            words = []
+            if markers:
+                for index, marker in enumerate(markers):
+                    end = markers[index + 1].start() if index + 1 < len(markers) else len(content)
+                    stamp = int(marker[1]) * 60 + float(marker[2]) - advance
+                    words.append({"time": round(stamp, 3), "text": content[marker.end():end]})
+                prefix = content[:markers[0].start()]
+                content = prefix + "".join(word["text"] for word in words)
+                if prefix or len(matches) > 1:
+                    words = []
             if not content:
                 continue
             for m in matches:
@@ -1563,23 +1584,24 @@ def parse_lrc_lines(lrc_text: str, trans_text: str = "") -> List[Dict[str, Any]]
                 ss = int(m.group(2))
                 ms_raw = m.group(3) or "0"
                 frac = int(ms_raw) / (1000.0 if len(ms_raw) == 3 else 100.0 if len(ms_raw) == 2 else 10.0)
-                t = round(mm * 60 + ss + frac, 3)
-                out.append((t, content))
-        out.sort(key=lambda x: x[0])
+                stamp = round(mm * 60 + ss + frac - advance, 3)
+                row = out.setdefault(stamp, {"time": stamp, "text": content, "trans": ""})
+                if content != row["text"]:
+                    row["trans"] = " / ".join(dict.fromkeys(filter(None, [row["trans"], content])))
+                elif words:
+                    row["words"] = words
         return out
 
     main_lines = _parse_map(lrc_text)
     trans_lines = _parse_map(trans_text)
-    result: List[Dict[str, Any]] = []
-    for t, text in main_lines:
-        # Match closest translation line within 0.45s
-        trans = ""
-        if trans_lines:
-            best = min(trans_lines, key=lambda x: abs(x[0] - t))
-            if abs(best[0] - t) < 0.45:
-                trans = best[1]
-        result.append({"time": t, "text": text, "trans": trans})
-    return result
+    for stamp, translation in trans_lines.items():
+        if not main_lines:
+            break
+        closest = min(main_lines, key=lambda value: abs(value - stamp))
+        row = main_lines[closest]
+        if abs(closest - stamp) < 0.45 and not row["trans"] and translation["text"] != row["text"]:
+            row["trans"] = translation["text"]
+    return [main_lines[stamp] for stamp in sorted(main_lines)]
 
 
 def _norm_lyric_text(s: str) -> str:
@@ -1704,13 +1726,31 @@ def parse_custom_lyrics_input(raw_text: str, duration: float = 0.0) -> tuple:
     raw_rows = [r.strip() for r in txt.splitlines() if r.strip()]
     if not raw_rows:
         return [], "自定义文本歌词"
-    span = max(float(duration or 0) - 6.0, len(raw_rows) * 3.2, 20.0)
-    step = span / max(len(raw_rows), 1)
+    length = duration if duration > 0 else len(raw_rows) * 3.2 + 6
+    intro = min(2, length * 0.05)
+    step = (length - 3 * intro) / len(raw_rows)
     lines = [
-        {"time": round(2.0 + i * step, 2), "text": r, "trans": ""}
+        {"time": round(intro + i * step, 3), "text": r, "trans": ""}
         for i, r in enumerate(raw_rows)
     ]
     return lines, "自定义文本歌词（均匀滚动）"
+
+
+def cached_lyric_lines(track, cached):
+    lines = cached.get("lines") or []
+    source = cached.get("source", "")
+    if source.startswith("自定义文本歌词") and track.get("duration"):
+        return parse_custom_lyrics_input("\n".join(row["text"] for row in lines), float(track["duration"]))[0]
+    if not cached.get("timeline") and source.startswith(("B站字幕", "B站 AI 字幕", "本地 Whisper")):
+        return chapter_lines(track, lines)
+    if not cached.get("timeline") and source == "自定义 LRC 歌词":
+        merged = {}
+        for row in lines:
+            first = merged.setdefault(row["time"], row)
+            if first["text"] != row["text"] and not first.get("trans"):
+                first["trans"] = row["text"]
+        return list(merged.values())
+    return lines
 
 
 async def _fetch_bili_subtitle_candidates(sess: aiohttp.ClientSession, track: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1810,15 +1850,15 @@ async def _search_netease_candidates(
                     "duration": round((item.get("duration") or 0) / 1000.0),
                     "lineCount": len(parsed),
                     "hasTrans": bool(trans_lrc.strip()),
-                    "score": score + (0.08 if trans_lrc.strip() else 0.0),
-                    "source": f"{name}{f' · {ar}' if ar else ''}",
+                    "score": score,
+                    "source": f"网易云 · {name}{f' · {ar}' if ar else ''}",
                     "lines": parsed,
                 })
-                if len(candidates) >= limit and not manual:
+                if len(candidates) >= limit:
                     break
         except Exception:
             pass
-        if not manual and any(c["score"] >= 0.75 for c in candidates):
+        if len(candidates) >= limit or (not manual and any(c["score"] >= 0.75 for c in candidates)):
             break
     candidates.sort(key=lambda x: (x["score"], x["hasTrans"], x["lineCount"]), reverse=True)
     return candidates[:limit]
@@ -1879,6 +1919,63 @@ async def _search_lrclib_candidates(
     return candidates[:limit]
 
 
+def chapter_lines(track, lines):
+    if not track.get("isChapter"):
+        return lines
+    start = float(track.get("trimStart") or 0)
+    end = float(track.get("trimEnd") or 0)
+    return [dict(row, time=round(row["time"] - start, 3)) for row in lines
+            if row["time"] >= start and (end <= start or row["time"] < end)]
+
+
+def lyric_rank(track, candidate):
+    if candidate["provider"].startswith("bili"):
+        if candidate["isAi"]:
+            return 0.25
+        return (0.82 if candidate["lineCount"] >= 8 else 0.52) + (0.03 if "zh" in candidate["id"] else 0)
+    score = candidate["score"]
+    artist = _norm_lyric_text(candidate["artist"])
+    if artist and artist in _norm_lyric_text((track.get("artist") or "") + (track.get("title") or "")):
+        score += 0.1
+    duration = float(track.get("duration") or 0)
+    length = candidate.get("duration")
+    if duration and length:
+        difference = abs(duration - length)
+        score += 0.12 if difference <= 3 else -min(0.8, difference / max(20, duration * 0.25))
+    for variant in (r"\blive\b|现场", r"翻唱|\bcover\b", r"加速|sped up", r"remix|混音", r"伴奏|instrumental"):
+        if bool(re.search(variant, track["title"], re.I)) != bool(re.search(variant, candidate["title"], re.I)):
+            score -= 0.22
+    return score + (0.03 if candidate["hasTrans"] else 0)
+
+
+async def ranked_lyrics(track, query="", manual=False):
+    title, artist = track.get("title", ""), track.get("artist", "")
+    queries = [query] if query else extract_lyric_queries(title, artist)
+    session = await get_http()
+    args = (session, queries[:3], query or title, "" if query else artist, manual or bool(query))
+    jobs = [_search_netease_candidates(*args), _search_lrclib_candidates(*args)]
+    if not query or manual:
+        jobs.append(_fetch_bili_subtitle_candidates(session, track))
+    groups = await asyncio.gather(*(asyncio.wait_for(job, 15 if manual else 8) for job in jobs),
+                                  return_exceptions=True)
+    ranked = []
+    for group in groups:
+        if isinstance(group, Exception):
+            continue
+        for candidate in group:
+            if candidate["provider"].startswith("bili"):
+                candidate["lines"] = chapter_lines(track, candidate["lines"])
+                candidate["lineCount"] = len(candidate["lines"])
+                if not candidate["lines"] or (not manual and candidate["lineCount"] < 4):
+                    continue
+            elif not manual and not query and candidate["score"] < 0.5:
+                continue
+            candidate["score"] = round(lyric_rank(track, candidate), 3)
+            if manual or query or candidate["score"] >= 0.45 or candidate["provider"] == "bili_ai":
+                ranked.append(candidate)
+    return sorted(ranked, key=lambda item: item["score"], reverse=True), queries
+
+
 async def handle_track_lyrics(request: web.Request) -> web.Response:
     tid = request.match_info["id"]
     track = store.get_track(tid)
@@ -1895,51 +1992,25 @@ async def handle_track_lyrics(request: web.Request) -> web.Response:
             if fpath.exists():
                 try:
                     cached = json.loads(fpath.read_text(encoding="utf-8"))
-                    if len(cached.get("lines") or []) >= 4 or fpath == custom_file:
+                    if cached.get("lines") and (cached.get("timeline") or fpath == custom_file or len(cached["lines"]) >= 4):
+                        cached["lines"] = cached_lyric_lines(track, cached)
+                        if not cached["lines"]:
+                            continue
                         cached["offset"] = float(track.get("lyricOffset", cached.get("offset")) or 0.0)
                         return web.json_response(cached)
                 except Exception:
                     pass
 
-    lines: List[Dict[str, Any]] = []
-    source_label = ""
-    sess = await get_http()
-
-    queries = [custom_q] if custom_q else extract_lyric_queries(track.get("title", ""), track.get("artist", ""))
-    bili_subs: List[Dict[str, Any]] = []
-    if not custom_q:
-        bili_subs = await _fetch_bili_subtitle_candidates(sess, track)
-        human_subs = [s for s in bili_subs if not s["isAi"] and s["lineCount"] >= 8]
-        if human_subs:
-            best_sub = sorted(human_subs, key=lambda x: ("zh" in x["id"] or "中" in x["source"], x["lineCount"]), reverse=True)[0]
-            lines = best_sub["lines"]
-            source_label = best_sub["source"]
-
-    if not lines:
-        ne_cands = await _search_netease_candidates(sess, queries, track.get("title", ""), track.get("artist", ""), manual=bool(custom_q))
-        if ne_cands:
-            lines = ne_cands[0]["lines"]
-            source_label = ne_cands[0]["source"]
-
-    if not lines:
-        lrc_cands = await _search_lrclib_candidates(sess, queries, track.get("title", ""), track.get("artist", ""), manual=bool(custom_q))
-        if lrc_cands:
-            lines = lrc_cands[0]["lines"]
-            source_label = lrc_cands[0]["source"]
-
-    # Fallback to Bilibili AI subtitles only if online lyric DBs found nothing
-    if not lines and not custom_q and bili_subs:
-        ai_subs = sorted([s for s in bili_subs if s["lineCount"] >= 4], key=lambda x: ("zh" in x["id"], x["lineCount"]), reverse=True)
-        if ai_subs:
-            lines = ai_subs[0]["lines"]
-            source_label = f"{ai_subs[0]['source']} (自动识别)"
-
+    candidates, _ = await ranked_lyrics(track, custom_q)
+    best = candidates[0] if candidates else {}
+    lines = best.get("lines", [])
     payload = {
+        "timeline": "track",
         "lines": lines,
-        "source": source_label,
+        "source": best.get("source", ""),
         "offset": float(track.get("lyricOffset") or 0.0),
     }
-    if lines:
+    if lines and not custom_file.exists():
         try:
             cache_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         except Exception:
@@ -1953,16 +2024,7 @@ async def handle_search_lyric_candidates(request: web.Request) -> web.Response:
     if not track:
         return web.json_response({"error": "曲目不存在"}, status=404)
     q = (request.query.get("q") or "").strip()
-    queries = [q] if q else extract_lyric_queries(track.get("title", ""), track.get("artist", ""))
-    sess = await get_http()
-    ne_task = _search_netease_candidates(sess, queries, track.get("title", ""), track.get("artist", ""), manual=True, limit=6)
-    lrc_task = _search_lrclib_candidates(sess, queries, track.get("title", ""), track.get("artist", ""), manual=True, limit=4)
-    bili_task = _fetch_bili_subtitle_candidates(sess, track)
-    ne_cands, lrc_cands, bili_cands = await asyncio.gather(ne_task, lrc_task, bili_task)
-
-    all_cands = ne_cands + lrc_cands + bili_cands
-    # Strip full lines from preview response? Keep a short preview and store full lines in a short-lived cache or return lightweight objects
-    # Returning lines directly (a few KB per candidate) makes selection instant!
+    all_cands, queries = await ranked_lyrics(track, q, manual=True)
     for c in all_cands:
         c["preview"] = " / ".join(ln["text"] for ln in (c.get("lines") or [])[:2])
     return web.json_response({"candidates": all_cands, "queries": queries})
@@ -1977,7 +2039,7 @@ async def handle_save_track_lyrics(request: web.Request) -> web.Response:
     if "lines" in body and isinstance(body["lines"], list):
         lines = body["lines"]
         source_label = str(body.get("source") or "手动选择歌词")
-        is_custom = bool(body.get("custom", False))
+        is_custom = bool(body.get("custom", True))
     else:
         raw_text = str(body.get("rawText") or "")
         lines, source_label = parse_custom_lyrics_input(raw_text, float(track.get("duration") or 0))
@@ -1991,6 +2053,7 @@ async def handle_save_track_lyrics(request: web.Request) -> web.Response:
         "source": source_label,
         "offset": float(track.get("lyricOffset") or 0.0),
     }
+    payload["timeline"] = "track"
     cache_file = CACHE_LYRIC_DIR / f"{tid}.json"
     custom_file = CACHE_LYRIC_DIR / f"{tid}.custom.json"
     cache_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -2043,6 +2106,8 @@ async def handle_transcribe_track_lyrics(request: web.Request) -> web.Response:
     if not track:
         return web.json_response({"error": "曲目不存在"}, status=404)
 
+    custom_file = CACHE_LYRIC_DIR / f"{tid}.custom.json"
+    previous_save = custom_file.stat().st_mtime_ns if custom_file.exists() else None
     audio_path: Optional[Path] = None
     tmp_path: Optional[Path] = None
     if track.get("source") == "local":
@@ -2060,7 +2125,7 @@ async def handle_transcribe_track_lyrics(request: web.Request) -> web.Response:
                     track["cid"] = view_res["items"][0]["cid"]
                     store.save()
             stream_info = await resolve_bilibili_audio_url(track["bvid"], int(track["cid"]), target_qn=0, enable_hires=False)
-            tmp_path = CACHE_LYRIC_DIR / f"_tmp_{tid}.m4a"
+            tmp_path = CACHE_LYRIC_DIR / f"_tmp_{tid}_{uuid.uuid4().hex}.m4a"
             sess = await get_http()
             async with sess.get(stream_info["url"], headers={"User-Agent": BILI_HEADERS["User-Agent"]}) as r:
                 with open(tmp_path, "wb") as fh:
@@ -2073,7 +2138,7 @@ async def handle_transcribe_track_lyrics(request: web.Request) -> web.Response:
 
     try:
         loop = asyncio.get_running_loop()
-        lines = await loop.run_in_executor(None, _run_whisper_sync, str(audio_path))
+        lines = chapter_lines(track, await loop.run_in_executor(None, _run_whisper_sync, str(audio_path)))
     except Exception as exc:
         return web.json_response({"error": f"本地 AI 听写失败：{exc}"}, status=500)
     finally:
@@ -2089,10 +2154,14 @@ async def handle_transcribe_track_lyrics(request: web.Request) -> web.Response:
     payload = {
         "lines": lines,
         "source": "本地 Whisper AI 听写",
+        "timeline": "track",
         "offset": float(track.get("lyricOffset") or 0.0),
     }
+    latest_save = custom_file.stat().st_mtime_ns if custom_file.exists() else None
+    if latest_save != previous_save:
+        return web.json_response({"error": "听写期间歌词已更改，已保留新版本"}, status=409)
     (CACHE_LYRIC_DIR / f"{tid}.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    (CACHE_LYRIC_DIR / f"{tid}.custom.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    custom_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     return web.json_response(payload)
 
 
@@ -2464,11 +2533,11 @@ async def handle_track_qualities(request: web.Request) -> web.Response:
 def invalidate_media_url(url: str) -> None:
     # A browser reload should resolve a fresh CDN address after a failed transfer.
     for key, info in list(stream_url_cache.items()):
-        if info["url"] == url:
+        if info["url"] == url or url in info.get("urls", []):
             del stream_url_cache[key]
 
 
-async def proxy_media(request, url, headers, mime, extra_headers=None, *, cached_fallback=None):
+async def proxy_media(request, url, headers, mime, extra_headers=None, *, failover=False, on_ready=None):
     """Resume interrupted CDN reads within the original browser response."""
     sess = await get_http()
     headers = {**headers, "Accept-Encoding": "identity"}
@@ -2484,11 +2553,10 @@ async def proxy_media(request, url, headers, mime, extra_headers=None, *, cached
             async with sess.get(url, headers=headers, timeout=MEDIA_TIMEOUT) as upstream:
                 span = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", upstream.headers.get("Content-Range", ""))
                 if response is None:
-                    if upstream.status in (401, 403, 404, 410) or upstream.status >= 500:
-                        invalidate_media_url(url)
-                    if (cached_fallback and upstream.status >= 400 and upstream.status != 416
-                            and cached_fallback.exists()):
-                        return cached_response(cached_fallback)
+                    if failover and (upstream.status in (401, 403, 404, 410) or upstream.status >= 500):
+                        raise aiohttp.ClientError(f"CDN HTTP {upstream.status}")
+                    if on_ready and upstream.status in (200, 206):
+                        on_ready()
                     out = {"Access-Control-Allow-Origin": "*", "Accept-Ranges": "bytes", **(extra_headers or {})}
                     for key in ("Content-Length", "Content-Range", "Content-Type"):
                         if key in upstream.headers:
@@ -2522,7 +2590,6 @@ async def proxy_media(request, url, headers, mime, extra_headers=None, *, cached
                     return response
         except (aiohttp.ClientError, asyncio.TimeoutError):
             if response is None:
-                invalidate_media_url(url)
                 raise
         if end is None or offset > end or attempt == 2 or request.transport is None:
             break
@@ -2535,6 +2602,32 @@ async def proxy_media(request, url, headers, mime, extra_headers=None, *, cached
     if request.transport is not None:
         request.transport.close()
     return response
+
+
+async def proxy_bili(request, resolve, *, cached=None, video=False, on_ready=None):
+    for _ in range(2):
+        info = await resolve()
+        if cached and cached.exists() and info["ext"] != ".hires.m4a":
+            return cached_response(cached)
+        extra = {} if video else {"X-BiliWave-Cache": "MISS", "X-BiliWave-Quality": info.get("quality", "AAC")}
+        urls = info.get("urls") or [info["url"]]
+        for url in urls:
+            def selected():
+                if url != urls[0]:
+                    info["urls"] = [url] + [other for other in urls if other != url]
+                    info["url"] = url
+                if on_ready:
+                    on_ready(url, info)
+
+            try:
+                return await proxy_media(request, url, get_bili_request_headers(),
+                                         info.get("mime", "video/mp4" if video else "audio/mp4"),
+                                         extra, failover=True, on_ready=selected)
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                if request.transport is None:
+                    raise
+        invalidate_media_url(info["url"])
+    raise aiohttp.ClientError("播放地址刷新后仍不可用")
 
 
 async def handle_video_stream(request: web.Request) -> web.StreamResponse:
@@ -2552,9 +2645,8 @@ async def handle_video_stream(request: web.Request) -> web.StreamResponse:
             if view_res["items"]:
                 track["cid"] = view_res["items"][0]["cid"]
                 store.save()
-        vinfo = await resolve_bilibili_video_url(track["bvid"], int(track["cid"]), target_qn=target_qn)
-        up_headers = get_bili_request_headers()
-        return await proxy_media(request, vinfo["url"], up_headers, "video/mp4")
+        return await proxy_bili(request, lambda: resolve_bilibili_video_url(
+            track["bvid"], int(track["cid"]), target_qn=target_qn), video=True)
     except Exception as exc:
         return web.Response(status=502, text=f"Video stream error: {exc}")
 
@@ -2569,7 +2661,10 @@ def cached_response(path: Path) -> web.FileResponse:
 
 async def handle_stream(request: web.Request) -> web.StreamResponse:
     tid = request.match_info["id"]
+    preview = re.fullmatch(r"preview_(BV[a-zA-Z0-9]{10})_(\d{1,20})", tid)
     track = store.get_track(tid)
+    if preview:
+        track = dict(id=tid, source="bilibili", bvid=preview[1], cid=int(preview[2]))
     if not track:
         return web.Response(status=404, text="Track not found")
 
@@ -2599,40 +2694,34 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
             return cached_response(cached_audio)
 
     # 3. Live proxy stream with Range support + silent background cache
+    def start_cache(audio_url, info):
+        if preview or store.get_track(tid) is not track:
+            return
+        if info.get("quality") and track.get("quality") != info["quality"]:
+            track["quality"] = info["quality"]
+            store.save()
+        if use_cache and store.data["settings"].get("autoCache", True) and generation == cache_generation:
+            key = audio_key(track)
+            if key not in caching_tasks or caching_tasks[key].done():
+                caching_tasks[key] = asyncio.create_task(background_cache_audio(track, audio_url, info["ext"]))
+
     try:
         if track.get("source") == "bilibili":
             if not track.get("cid"):
                 view_res = await resolve_bilibili_view(bvid=track["bvid"])
                 if view_res["items"]:
                     track["cid"] = view_res["items"][0]["cid"]
-                    store.save()
-            stream_info = await resolve_bilibili_audio_url(track["bvid"], int(track["cid"]), target_qn=target_qn, enable_hires=en_hires)
-            if cached_audio and use_cache and stream_info["ext"] != ".hires.m4a" and cached_audio.exists():
-                return cached_response(cached_audio)
-            audio_url = stream_info["url"]
-            default_mime = stream_info["mime"]
-            cache_ext = stream_info["ext"]
-            if stream_info.get("quality") and track.get("quality") != stream_info["quality"]:
-                track["quality"] = stream_info["quality"]
-                store.save()
-            up_headers = get_bili_request_headers()
-        else:
-            info = await resolve_via_ytdlp(track["sourceUrl"])
-            audio_url = info["items"][0]["directUrl"]
-            default_mime = "audio/mp4"
-            cache_ext = ".m4a"
-            up_headers = {"User-Agent": BILI_HEADERS["User-Agent"]}
-
-        if (use_cache and store.data["settings"].get("autoCache", True)
-                and generation == cache_generation and store.get_track(tid) is track):
-            key = audio_key(track)
-            if key not in caching_tasks or caching_tasks[key].done():
-                caching_tasks[key] = asyncio.create_task(background_cache_audio(track, audio_url, cache_ext))
-
-        return await proxy_media(request, audio_url, up_headers, default_mime, {
-            "X-BiliWave-Cache": "MISS",
-            "X-BiliWave-Quality": track.get("quality") or "AAC",
-        }, cached_fallback=cached_audio)
+                    if not preview:
+                        store.save()
+            return await proxy_bili(request, lambda: resolve_bilibili_audio_url(
+                track["bvid"], int(track["cid"]), target_qn=target_qn, enable_hires=en_hires),
+                cached=cached_audio if use_cache else None, on_ready=start_cache)
+        info = await resolve_via_ytdlp(track["sourceUrl"])
+        audio_url = info["items"][0]["directUrl"]
+        up_headers = {"User-Agent": BILI_HEADERS["User-Agent"]}
+        return await proxy_media(request, audio_url, up_headers, "audio/mp4", {
+            "X-BiliWave-Cache": "MISS", "X-BiliWave-Quality": track.get("quality") or "AAC",
+        }, on_ready=lambda: start_cache(audio_url, {"ext": ".m4a"}))
     except Exception as exc:
         if cached_audio and cached_audio.exists():
             return cached_response(cached_audio)
@@ -2654,7 +2743,10 @@ async def on_cleanup(app: web.Application) -> None:
 async def check_library(request, handler):
     if store.load_error and request.path.startswith("/api/") and request.path != "/api/health":
         return web.json_response({"error": store.load_error}, status=503)
-    return await handler(request)
+    response = await handler(request)
+    if request.path in {"/", "/index.html", "/app.js", "/style.css"}:
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 def create_app() -> web.Application:

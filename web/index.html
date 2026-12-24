@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BiliWave</title>
   <link rel="icon" type="image/png" href="/icon.png" />
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/style.css?v=20261224-2" />
 </head>
 <body>
   <!-- Deep Apple-style Fluid Ambient Mesh -->
@@ -118,7 +118,7 @@
       </div>
 
       <div class="sidebar-bottom">
-        <button class="foot-chip" id="openSettingsBtn" title="音质与 B 站大会员 Hi-Res 设置">
+        <button class="foot-chip" id="openSettingsBtn" title="播放、曲库与音质设置">
           <span class="lossless-dot" id="hiresDot"></span>
           <span id="audioModeLabel">原盘直通</span>
         </button>
@@ -412,7 +412,7 @@
         <div class="lyric-drawer" id="lyricPasteBar" style="display:none;">
           <textarea id="lyricPasteInput" rows="4" placeholder="粘贴 LRC（[00:12.34] 歌词）、SRT 或纯文本歌词（每行一句）…"></textarea>
           <div class="lyric-paste-actions">
-            <span class="lyric-paste-hint">支持 .lrc / .srt / 纯文本，保存后永久绑定此曲目</span>
+            <span class="lyric-paste-hint">支持逐字 LRC、SRT 和纯文本；分章歌曲请用章内时间</span>
             <div style="display:flex;gap:6px;">
               <button class="tiny-pill-btn" id="lyricPasteCancelBtn">取消</button>
               <button class="pill-action primary pill-sm" id="lyricPasteSaveBtn">保存歌词</button>
@@ -423,13 +423,14 @@
         <!-- Apple Music Style Depth Synced Lyrics -->
         <div class="lyrics-viewport" id="sheetLyricsPane">
           <div class="lyrics-scroll" id="lyricsScroll"></div>
+          <button class="tiny-pill-btn lyric-follow" id="lyricFollowBtn" hidden>回到当前句</button>
           <div class="lyrics-source" id="lyricsSource"></div>
         </div>
 
         <!-- Up Next Minimal Queue -->
         <div class="sheet-queue" id="sheetQueuePane" style="display:none;">
           <div class="sq-head">
-            <span>接下来播放</span>
+            <span>播放队列</span>
             <span id="npQueueCount">0 首</span>
           </div>
           <div class="sq-list" id="npQueueList"></div>
@@ -499,12 +500,20 @@
   <div class="modal-backdrop" id="settingsModal" style="display:none;">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>音质与无损设置</h3>
+        <h3>播放与曲库设置</h3>
         <button class="tiny-icon-btn" id="closeSettingsModalBtn">
           <svg viewBox="0 0 20 20" fill="none"><path d="m5.5 5.5 9 9m0-9-9 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </div>
       <div class="modal-body settings-body">
+        <div class="setting-block">
+          <div class="sb-title">播放与续听</div>
+          <label class="checkbox-row"><input type="checkbox" id="autoSkip">恢复失败后自动跳到下一首</label>
+          <div class="sb-desc">最多连续尝试 3 首。听课时建议关闭，避免跳过章节。</div>
+          <label class="checkbox-row"><input type="checkbox" id="groupParts">在全部音乐中折叠多分 P 和拆分章节</label>
+          <label class="checkbox-row"><input type="checkbox" id="rememberProgress">记住合集和 10 分钟以上音频的进度</label>
+          <div class="sb-desc">进度仅保存在当前浏览器。关闭后暂停记录与续播，已有进度保留。</div>
+        </div>
         <div class="setting-block">
           <div class="sb-title">原盘直通输出（Bit-Perfect）</div>
           <div class="sb-desc">默认不经过 Web Audio 重采样，音频流直接送入系统声卡，保留最通透的原盘动态。仅在沉浸页开启「声波频谱」时按需挂载分析器。</div>
@@ -699,6 +708,16 @@
   <audio id="audioEl" preload="auto"></audio>
   <canvas id="colorCanvas" width="32" height="32" hidden></canvas>
 
-  <script src="/app.js"></script>
+  <script>
+    document.getElementById("heroSub").textContent = "正在加载曲库…";
+    window.addEventListener("error", function reportStartupError(event) {
+      const status = document.getElementById("heroSub");
+      if (status.textContent !== "正在加载曲库…") return;
+      if (event.target.id === "playerScript" || event.filename?.includes("/app.js")) {
+        status.textContent = event.message ? `启动失败 (${event.lineno})：${event.message}` : "播放器脚本加载失败";
+      }
+    }, true);
+  </script>
+  <script id="playerScript" src="/app.js?v=20261224-3"></script>
 </body>
 </html>

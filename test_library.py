@@ -36,6 +36,60 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(db.backup.exists())
         self.assertEqual(s.LIBRARY_FILE.read_bytes(), original)
 
+    async def test_backup_then_refresh_preserves_range(self):
+        server = self.s
+        server.store.data["settings"]["autoCache"] = False
+        attempts = []
+
+        async def media(request):
+            attempts.append((request.path, request.headers.get("Range")))
+            if request.path == "/expired":
+                raise web.HTTPForbidden()
+            if request.path == "/down":
+                raise web.HTTPServiceUnavailable()
+            return web.Response(status=206, body=b"abcd", headers={"Content-Range": "bytes 3-6/10"})
+
+        app = web.Application()
+        app.router.add_get("/{name}", media)
+        async with TestServer(app) as cdn:
+            expired, down, good = [str(cdn.make_url(path)) for path in ("/expired", "/down", "/good")]
+            urls = server.media_candidates(dict(base_url=expired, backup_url=[expired, down, down]))
+            self.assertEqual(urls, [expired, down])
+            original = dict(url=expired, urls=urls, ext=".m4a")
+            server.stream_url_cache["old"] = original
+            server.resolve_bilibili_audio_url = AsyncMock(side_effect=[original, dict(url=good, ext=".m4a")])
+            async with self.client.get("/api/stream/A", headers={"Range": "bytes=3-6"}) as response:
+                self.assertEqual(response.status, 206)
+                self.assertEqual(await response.read(), b"abcd")
+            self.assertEqual(attempts, [(path, "bytes=3-6") for path in ("/expired", "/down", "/good")])
+            self.assertNotIn("old", server.stream_url_cache)
+            self.assertEqual(server.resolve_bilibili_audio_url.await_count, 2)
+
+    async def test_preview_uses_backup_without_import_or_cache(self):
+        server = self.s
+        server.store.data["settings"]["buvid3"] = "test"
+        original = server.LIBRARY_FILE.read_bytes()
+
+        async def media(request):
+            if request.path == "/bad":
+                raise web.HTTPGone()
+            return web.Response(body=b"audio")
+
+        app = web.Application()
+        app.router.add_get("/{name}", media)
+        async with TestServer(app) as cdn:
+            urls = [str(cdn.make_url(path)) for path in ("/bad", "/good")]
+            info = dict(url=urls[0], urls=urls, ext=".m4a", quality="AAC")
+            server.resolve_bilibili_view = AsyncMock(return_value={"items": [{"cid": 123}]})
+            server.resolve_bilibili_audio_url = AsyncMock(return_value=info)
+            async with self.client.get("/api/stream/preview_BV1234567890_0") as response:
+                self.assertEqual(await response.read(), b"audio")
+            self.assertEqual(info["url"], urls[1])
+            server.resolve_bilibili_audio_url.assert_awaited_once()
+            self.assertFalse(server.caching_tasks)
+            self.assertEqual(server.LIBRARY_FILE.read_bytes(), original)
+            self.assertEqual(len(server.store.data["tracks"]), 3)
+
     async def test_corrupt_library_restores_tracks_and_playlist(self):
         s = self.s
         s.LIBRARY_FILE.write_bytes(b'{"tracks":[')
@@ -79,11 +133,70 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["track"]["duration"], 175)
         self.assertEqual(s.store.get_track("root")["duration"], 3600)
 
+    def test_lyric_formats(self):
+        server = self.s
+        lines = server.parse_lrc_lines(
+            "[offset:+500]\n[00:02.00]<00:02.00>甲<00:02.50>乙\n[00:02.00]译文\n[00:04][00:06]重复")
+        self.assertEqual([row["time"] for row in lines], [1.5, 3.5, 5.5])
+        self.assertEqual(lines[0]["text"], "甲乙")
+        self.assertEqual(lines[0]["trans"], "译文")
+        self.assertEqual(lines[0]["words"][1], {"time": 2, "text": "乙"})
+        lines, _ = server.parse_custom_lyrics_input("示例\n" * 100, 180)
+        self.assertEqual(len(lines), 100)
+        self.assertLess(lines[-1]["time"], 180)
+        self.assertGreater(lines[-1]["time"], 170)
+
+    async def test_lyric_ranking_and_chapter_cache(self):
+        server = self.s
+        track = server.store.get_track("A")
+        track.update(duration=180, title="Demo", artist="Test")
+        server.get_http = AsyncMock(return_value=None)
+        rows = [dict(time=stamp, text=str(stamp)) for stamp in [119, *range(120, 130), 300]]
+        subtitle = dict(provider="bili_cc", isAi=False, id="bili:zh", lines=rows, source="B站字幕")
+        song = dict(title="Demo", artist="Test", duration=180, score=1, hasTrans=False,
+                    provider="lrclib", source="good", lines=rows[:4])
+        server._fetch_bili_subtitle_candidates = AsyncMock(return_value=[subtitle])
+        server._search_netease_candidates = AsyncMock(return_value=[
+            dict(song, provider="netease", title="Demo (Live)", duration=240, source="bad")])
+        server._search_lrclib_candidates = AsyncMock(return_value=[song])
+        result = await self.request("GET", "tracks/A/lyrics/search")
+        self.assertEqual([item["source"] for item in result["candidates"]], ["good", "B站字幕", "bad"])
+        self.assertEqual([row["time"] for row in result["candidates"][1]["lines"]], list(range(10)))
+        server._search_lrclib_candidates = AsyncMock(side_effect=TimeoutError())
+        server._fetch_bili_subtitle_candidates = AsyncMock(return_value=[dict(subtitle, lines=rows)])
+        for attempt in range(2):
+            result = await self.request("GET", "tracks/A/lyrics")
+            self.assertEqual(result["source"], "B站字幕")
+            self.assertEqual(result["lines"][0]["time"], 0)
+        server._fetch_bili_subtitle_candidates.assert_awaited_once()
+
     async def test_zero_offset_overrides_stale_lyrics_cache(self):
         await self.request("PATCH", "tracks/A", json={"lyricOffset": 1.5})
         await self.request("POST", "tracks/A/lyrics", json={"lines": [{"time": 1, "text": "Hi"}], "custom": True})
         await self.request("PATCH", "tracks/A", json={"lyricOffset": 0})
         self.assertEqual((await self.request("GET", "tracks/A/lyrics"))["offset"], 0)
+
+    async def test_legacy_lyric_cache(self):
+        server = self.s
+        track = server.store.get_track("A")
+        rows = [{"time": stamp, "text": str(stamp)} for stamp in (119, 121, 300)]
+        result = server.cached_lyric_lines(track, {"lines": rows, "source": "本地 Whisper AI 听写"})
+        self.assertEqual(result, [{"time": 1, "text": "121"}])
+        track["duration"] = 10
+        result = server.cached_lyric_lines(track, {"lines": rows, "source": "自定义文本歌词（均匀滚动）"})
+        self.assertLess(result[-1]["time"], 10)
+
+    async def test_manual_lyrics_win_over_slow_transcription(self):
+        server = self.s
+        server.store.get_track("A").update(source="local", local_path=str(server.LIBRARY_FILE))
+        def simulate_transcription(path):
+            (server.CACHE_LYRIC_DIR / "A.custom.json").write_text('{"lines":[{"time":1,"text":"manual"}]}')
+            return [{"time": 125, "text": "late"}]
+        server._run_whisper_sync = simulate_transcription
+        async with self.client.post("/api/tracks/A/lyrics/transcribe") as response:
+            self.assertEqual(response.status, 409)
+        result = await self.request("GET", "tracks/A/lyrics")
+        self.assertEqual(result["lines"][0]["text"], "manual")
 
     async def test_offline_all_tiers_and_ranges(self):
         s = self.s
@@ -158,12 +271,25 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await asyncio.Event().wait()
 
+        async def media(request):
+            if request.path == "/bad":
+                raise web.HTTPForbidden()
+            response = web.StreamResponse()
+            await response.prepare(request)
+            await asyncio.wait_for(started.wait(), 2)
+            await response.write(b"ok")
+            return response
+
         s.background_cache_audio = AsyncMock(side_effect=blocked_download)
-        s.resolve_bilibili_audio_url = AsyncMock(return_value=dict(url="mock", mime="audio/mp4", ext=".m4a"))
-        s.proxy_media = AsyncMock(side_effect=lambda *a, **kw: web.Response(body=b"ok"))
-        for tid in ("A", "B"):
-            async with self.client.get("/api/stream/" + tid) as response:
-                self.assertEqual(await response.read(), b"ok")
+        app = web.Application()
+        app.router.add_get("/{name}", media)
+        async with TestServer(app) as cdn:
+            urls = [str(cdn.make_url(path)) for path in ("/bad", "/good")]
+            s.resolve_bilibili_audio_url = AsyncMock(return_value=dict(url=urls[0], urls=urls, ext=".m4a"))
+            for tid in ("A", "B"):
+                async with self.client.get("/api/stream/" + tid) as response:
+                    self.assertEqual(await response.read(), b"ok")
+            self.assertEqual(s.background_cache_audio.await_args.args[1], urls[1])
         await asyncio.wait_for(started.wait(), 2)
         s.background_cache_audio.assert_awaited_once()
         task = s.caching_tasks["root"]
@@ -211,7 +337,11 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
 
         s.resolve_bilibili_audio_url = slow_resolve
         s.background_cache_audio = AsyncMock()
-        s.proxy_media = AsyncMock(return_value=web.Response(body=b"ok"))
+        async def proxy(*args, **kwargs):
+            kwargs["on_ready"]()
+            return web.Response(body=b"ok")
+
+        s.proxy_media = proxy
         pending = asyncio.ensure_future(self.client.get("/api/stream/A"))
         await asyncio.wait_for(started.wait(), 2)
         await self.request("POST", "cache/clear")

@@ -27,12 +27,14 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         s.store.data["playlists"] = [dict(id="pl_test", name="Test", trackIds=["A"])]
         s.store.save()
         media = s.DATA_DIR / "silent.wav"
+        self.media = media
         with wave.open(str(media), "wb") as f:
             f.setparams((1, 2, 8000, 0, "NONE", ""))
             f.writeframes(bytes(30 * 8000 * 2))
 
         async def stream(request):
-            if not s.store.get_track(request.match_info["id"]):
+            tid = request.match_info["id"]
+            if not s.store.get_track(tid) and not tid.startswith("preview_"):
                 raise web.HTTPNotFound()
             return web.FileResponse(media)
 
@@ -91,6 +93,61 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         await p.locator('#ctxMenu [data-cmd="delete"]').click()
         await p.wait_for_function("id => !state.tracks.some(t => t.id === id)", arg=title)
 
+    async def test_cached_page_without_lyric_button_loads_library(self):
+        page = self.page
+        async def cached_index(route):
+            response = await route.fetch()
+            markup = await response.text()
+            markup = "\n".join(line for line in markup.splitlines() if 'id="lyricFollowBtn"' not in line)
+            await route.fulfill(response=response, body=markup)
+
+        await page.route(page.url, cached_index)
+        await page.reload()
+        await page.wait_for_selector(".track-row")
+        self.assertEqual(await page.locator("#lyricFollowBtn").count(), 0)
+        self.assertEqual(await page.evaluate("state.tracks.length"), 3)
+        await self.start_track(0)
+        await page.click("#toggleNowPlayingBtn")
+        await page.dispatch_event("#lyricsScroll", "wheel")
+
+    async def test_chapter_lyrics_seek_and_follow(self):
+        page = self.page
+        await self.start_track(1)
+        await page.evaluate("""async () => {
+          audio.pause();
+          audio.currentTime = 13.25;
+          await saveLyrics('B', {rawText: '[00:01]First\\n[00:03]<00:03>One<00:04>Two\\n[00:08]Last'});
+        }""")
+        await page.click("#toggleNowPlayingBtn")
+        await page.wait_for_selector(".lyric-line.active")
+        self.assertEqual(await page.locator(".lyric-line.active .lyric-main").inner_text(), "OneTwo")
+        self.assertEqual(await page.locator(".lyric-word.sung").count(), 1)
+        await page.dispatch_event("#lyricsScroll", "wheel")
+        self.assertTrue(await page.is_visible("#lyricFollowBtn"))
+        await page.click("#lyricFollowBtn")
+        await page.click("#lyricPlusBtn")
+        await page.locator(".lyric-line").last.click()
+        await page.wait_for_function("audio.currentTime >= 17.49 && audio.currentTime < 18.5")
+        self.assertFalse(await page.is_visible("#lyricFollowBtn"))
+
+    async def test_save_lyrics_ignores_previous_track(self):
+        page = self.page
+        await self.start_track(0)
+        await page.evaluate("""() => {
+          const original = api;
+          api = (url, options) => url.endsWith('/A/lyrics') && options?.method === 'POST'
+            ? new Promise(resolve => window.releaseLyrics = resolve) : original(url, options);
+          window.pendingLyrics = saveLyrics('A', {rawText: 'old'});
+        }""")
+        await page.click("#nextBtn")
+        await page.wait_for_function("state.currentTrackId === 'B' && !audio.paused")
+        await page.evaluate("""async () => {
+          await saveLyrics('B', {rawText: 'new'});
+          releaseLyrics({lines:[{time:0,text:'old'}]});
+          await pendingLyrics;
+        }""")
+        self.assertEqual(await page.locator(".lyric-main").text_content(), "new")
+
     async def test_delete_queued_and_playing_tracks(self):
         p = self.page
         await self.start_track(0)
@@ -103,6 +160,173 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         await p.wait_for_function("state.currentTrackId === 'A' && !audio.paused")
         await self.delete("A")
         self.assertTrue(await p.evaluate("!state.queue.length && !state.currentTrackId && !audio.getAttribute('src')"))
+
+    async def test_shuffle_drag_and_restore(self):
+        page = self.page
+        await self.start_track(0)
+        await page.click("#toggleNowPlayingBtn")
+        await page.click('[data-sheettab="queue"]')
+        await page.locator(".sq-item").nth(2).drag_to(page.locator(".sq-item").first)
+        self.assertEqual(await page.evaluate("state.queue.map(track => track.id)"), ["C", "A", "B"])
+        self.assertTrue(await page.evaluate("state.currentIndex === 1 && !audio.paused"))
+        await page.click("#closeSheetBtn")
+        await page.click("#playModeBtn")
+        await page.click("#playModeBtn")
+        self.assertEqual(await page.evaluate("state.queue[0].id"), "A")
+        self.assertTrue(await page.evaluate("""() => {
+          for (let round = 0; round < 100; round++) {
+            const queue = shuffleQueue(state.originalQueue, -1, 'A');
+            if (queue[0].id === 'A' || new Set(queue.map(track => track.id)).size !== 3) return false;
+          }
+          return true;
+        }"""))
+        await page.click("#playModeBtn")
+        self.assertEqual(await page.evaluate("playbackMode()"), "once")
+        await page.click("#playModeBtn")
+        self.assertEqual(await page.evaluate("state.queue.map(track => track.id)"), ["C", "A", "B"])
+        self.assertTrue(await page.evaluate("state.currentIndex === 1 && state.currentTrackId === 'A' && !audio.paused"))
+
+    async def test_card_parts_and_origin(self):
+        page = self.page
+        bvid = "BV1234567890"
+        self.s.store.get_track("A").update(bvid=bvid, page=1, album="合集")
+        parts = [dict(source="bilibili", bvid=bvid, page=num, cid=num, title=f"P{num}",
+                      album="合集", duration=276) for num in (1, 2, 3)]
+
+        async def resolve_parts(route):
+            self.assertEqual(route.request.post_data_json["input"], bvid)
+            await route.fulfill(json=dict(title="合集", artist="Test", isMultiPart=True, items=parts))
+
+        await page.route("**/api/resolve", resolve_parts)
+        await page.route("**/api/open_external", lambda route: route.fulfill(json={"ok": True}))
+        await page.reload()
+        await page.locator(".track-row").first.click(button="right")
+        await page.click('[data-cmd="parts"]')
+        await page.wait_for_selector(".rp-part-cb")
+        await page.click("#closeImportModalBtn")
+        await page.evaluate("""() => {
+          state.view = 'bili_search';
+          state.searchRemoteItems = [{bvid:'BV1234567890',cid:1,title:'合集',artist:'Test'}];
+          renderStage();
+        }""")
+        async with page.expect_request("**/api/open_external") as opened:
+            await page.click(".rec-origin-btn")
+        self.assertEqual((await opened.value).post_data_json["url"], f"https://www.bilibili.com/video/{bvid}")
+        await page.click(".rec-import-btn", modifiers=["Shift"])
+        await page.wait_for_selector(".rp-part-cb")
+        self.assertEqual(await page.locator(".rp-part-cb:checked").count(), 3)
+        self.assertEqual(len(self.s.store.data["tracks"]), 3)
+        await page.locator(".rp-part-cb").last.uncheck()
+        await page.select_option("#rpTargetPlaylist", "pl_test")
+        await page.click("#rpConfirmImportBtn")
+        await page.wait_for_selector("#importModal", state="hidden")
+        self.assertEqual(len(self.s.store.data["playlists"]), 1)
+        self.assertEqual(len(self.s.store.data["tracks"]), 4)
+        ids = self.s.store.data["playlists"][0]["trackIds"]
+        self.assertEqual([self.s.store.get_track(tid)["page"] for tid in ids], [1, 2])
+        for attempt in range(2):
+            await page.evaluate("switchView('bili_search')")
+            await page.click(".rec-import-btn")
+            await page.wait_for_function("state.view.startsWith('pl_')")
+            self.assertFalse(await page.is_visible("#importModal"))
+            self.assertEqual(len(self.s.store.data["playlists"]), 2)
+            self.assertEqual(len(self.s.store.data["tracks"]), 5)
+            self.assertEqual(await page.evaluate("getVisibleTracks().map(track => track.page)"), [1, 2, 3])
+            self.assertEqual(await page.locator(".track-row").count(), 3)
+        self.assertTrue(await page.evaluate("audio.paused"))
+
+    async def test_preview_favorite_preserves_position(self):
+        page = self.page
+        await page.evaluate("""() => {
+          state.view = 'bili_search';
+          state.searchRemoteItems = [{bvid:'BV1234567890',cid:7,title:'Preview',artist:'Test',source:'bilibili'}];
+          renderStage();
+        }""")
+        await page.click(".rec-card")
+        await page.wait_for_function("!audio.paused && audio.readyState >= 2")
+        self.assertEqual(len(self.s.store.data["tracks"]), 3)
+        await page.evaluate("audio.currentTime = 12")
+        await page.wait_for_function("!audio.seeking")
+        await page.click("#dockFavBtn")
+        await page.wait_for_function("currentTrack()?.favorite && !currentTrack().preview")
+        self.assertTrue(await page.evaluate("audio.currentTime >= 12 && !audio.paused"))
+        self.assertEqual(len(self.s.store.data["tracks"]), 4)
+
+    async def test_collection_order_resume_and_end(self):
+        page = self.page
+        self.s.store.get_track("A").update(bvid="BV1234567890", page=2, album="课程", cid=2)
+        self.s.store.get_track("C").update(bvid="BV1234567890", page=1, album="课程")
+        await page.reload()
+        await page.click(".collection-toggle")
+        self.assertEqual(await page.locator(".tr-title").all_text_contents(), ["C", "A", "B"])
+        await page.click(".collection-row .link-btn")
+        self.assertEqual(await page.locator(".tr-title").all_text_contents(), ["A", "C", "B"])
+        await page.click(".collection-row .pill-action")
+        await page.wait_for_function("state.currentTrackId === 'A' && !audio.paused && audio.readyState >= 2")
+        await page.evaluate("audio.currentTime = 13")
+        await page.wait_for_function("bookmarkFor(currentTrack()) >= 13")
+        await page.reload()
+        await page.click(".collection-row .pill-action")
+        await page.wait_for_function("state.currentTrackId === 'A' && audio.currentTime >= 13 && !audio.paused")
+        await page.evaluate("audio.currentTime = 29.8")
+        await page.wait_for_function("state.currentTrackId === 'C' && audio.readyState >= 2 && !audio.paused")
+        await page.evaluate("audio.currentTime = 29.8")
+        await page.wait_for_function("audio.paused && finishedTrackId === 'C'")
+        self.assertIsNone(await page.evaluate("readPreference('parts:BV1234567890')"))
+
+    async def test_options_and_skip_cancellation(self):
+        page = self.page
+        await page.click("#openSettingsBtn")
+        self.assertFalse(await page.is_checked("#autoSkip"))
+        await page.check("#autoSkip")
+        await page.uncheck("#groupParts")
+        await page.click("#saveSettingsBtn")
+        await page.wait_for_function("state.settings.autoSkip")
+        await page.reload()
+        await self.start_track(0)
+        self.assertTrue(await page.evaluate("state.settings.autoSkip && !state.settings.groupParts"))
+        await page.evaluate("audio.pause(); playbackFailed('test')")
+        await page.click("#nextBtn")
+        await page.wait_for_function("state.currentTrackId === 'B' && !audio.paused")
+        self.assertTrue(await page.evaluate("recoveryTimer === null"))
+        await page.evaluate("audio.pause(); playbackFailed('test')")
+        await page.wait_for_function("state.currentTrackId === 'C' && !audio.paused")
+
+    async def test_recovery_position_and_switch(self):
+        page = self.page
+        await self.start_track(0)
+        await page.evaluate("audio.currentTime = 12")
+        await page.wait_for_function("!audio.seeking")
+        await page.evaluate("""() => {
+          Object.defineProperty(audio, 'error', { configurable:true, value:{code:MediaError.MEDIA_ERR_NETWORK} });
+          audio.dispatchEvent(new Event('error'));
+          delete audio.error;
+        }""")
+        self.assertTrue(await page.evaluate("recoveryTimer !== null && resumePosition >= 12"))
+        await page.wait_for_function("audio.src.includes('&t=') && audio.currentTime >= 12 && !audio.paused && !audio.seeking && !resumePosition")
+        await page.evaluate("recoveryTimer = setTimeout(recoverPlayback, 2000)")
+        await page.click("#nextBtn")
+        await page.wait_for_function("state.currentTrackId === 'B' && audio.currentTime >= 10")
+        self.assertTrue(await page.evaluate("recoveryTimer === null && !resumePosition && !recoveryAttempts"))
+
+    async def test_long_audio_resume_and_disable(self):
+        page = self.page
+        with wave.open(str(self.media), "wb") as output:
+            output.setparams((1, 2, 8000, 0, "NONE", ""))
+            output.writeframes(bytes(605 * 8000 * 2))
+        await self.start_track(0)
+        await page.evaluate("audio.currentTime = 180")
+        await page.wait_for_function("bookmarkFor(currentTrack()) >= 180")
+        await page.reload()
+        await self.start_track(0)
+        await page.wait_for_function("audio.currentTime >= 180")
+        await page.click("#openSettingsBtn")
+        await page.uncheck("#rememberProgress")
+        await page.click("#saveSettingsBtn")
+        await page.wait_for_function("!state.settings.rememberProgress")
+        await page.reload()
+        await self.start_track(0)
+        self.assertTrue(await page.evaluate("audio.currentTime < 5 && readPreference('long:A').seconds >= 180"))
 
     async def test_delete_before_current_and_paused(self):
         p = self.page
