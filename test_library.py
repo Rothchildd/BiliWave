@@ -1,6 +1,7 @@
 import asyncio
+import time
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -27,6 +28,134 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.request(method, "/api/" + path, **opts) as response:
             self.assertEqual(response.status, 200, await response.text())
             return await response.json()
+
+    async def test_local_request_boundary(self):
+        for headers in ({"Host": "example.invalid"}, {"Origin": "null"}, {"Referer": "https://example.invalid/"},
+                        {"Origin": "https://example.invalid"}, {"Sec-Fetch-Site": "cross-site"}):
+            async with self.client.post("/api/auth/logout", headers=headers) as response:
+                self.assertEqual(response.status, 403)
+        with patch.object(self.s.os, "startfile", create=True) as start, patch("webbrowser.open") as browser:
+            async with self.client.post("/api/open_external", json={"url": "https://example.invalid"}) as response:
+                self.assertEqual(response.status, 400)
+            start.assert_not_called()
+            browser.assert_not_called()
+            await self.request("POST", "open_external", json={"url": "https://www.bilibili.com/video/test"})
+            self.assertEqual(start.call_count + browser.call_count, 1)
+
+    async def test_cache_paths_require_known_tracks(self):
+        server = self.s
+        lyric = server.CACHE_LYRIC_DIR / "unknown.json"
+        lyric.write_text("{}")
+        (server.CACHE_COVER_DIR / "unknown.jpg").write_bytes(bytes(300))
+        async with self.client.delete("/api/tracks/unknown/lyrics") as response:
+            self.assertEqual(response.status, 404)
+        async with self.client.get("/api/cover/unknown") as response:
+            self.assertEqual(response.status, 404)
+        self.assertTrue(lyric.exists())
+        with self.assertRaises(web.HTTPBadRequest):
+            server.cache_path(server.CACHE_LYRIC_DIR, "not/a/key", ".json")
+
+    async def test_invalid_settings_leave_library_and_cache_unchanged(self):
+        server = self.s
+        previous = server.store.data["settings"].copy()
+        original = server.LIBRARY_FILE.read_bytes()
+        for invalid in ([], {"maxCacheMB": "bad"}, {"maxCacheMB": False}, {"user": {}},
+                        {"volume": 2}, {"autoSkip": 1}, {"maxCacheMB": 0, "unexpected": True}):
+            async with self.client.patch("/api/settings", json=invalid) as response:
+                self.assertEqual(response.status, 400)
+        self.assertEqual(server.store.data["settings"], previous)
+        self.assertEqual(server.LIBRARY_FILE.read_bytes(), original)
+
+    async def test_cookie_validation_before_settings_change(self):
+        server = self.s
+        settings = server.store.data["settings"]
+        settings["sessdata"] = "old"
+        server.stream_url_cache["old"] = {}
+        server.validated_cookie = AsyncMock(return_value=web.json_response({}, status=401))
+        async with self.client.patch("/api/settings", json={"sessdata": "bad", "maxCacheMB": 0}) as response:
+            self.assertEqual(response.status, 401)
+        self.assertEqual(settings["sessdata"], "old")
+        self.assertEqual(settings["maxCacheMB"], 500)
+        self.assertIn("old", server.stream_url_cache)
+        server.validated_cookie.return_value = {"sessdata": "new", "user": None}
+        result = await self.request("PATCH", "settings", json={"sessdata": "new", "maxCacheMB": -1})
+        self.assertNotIn("sessdata", result["settings"])
+        self.assertEqual(settings["sessdata"], "new")
+        self.assertFalse(server.stream_url_cache)
+
+    async def test_login_and_logout_use_validated_profile(self):
+        server = self.s
+        upstream = web.Application()
+
+        async def profile(request):
+            return web.json_response({"code": 0, "data": {"isLogin": True, "mid": 123}})
+
+        upstream.router.add_get("/", profile)
+        client = TestClient(TestServer(upstream))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        server.get_http = AsyncMock(return_value=client)
+        with patch.object(client, "get", side_effect=lambda url, **opts: client.request("GET", "/", **opts)):
+            result = await self.request("POST", "auth/cookie", json={"cookie": "SESSDATA=dummy;bili_jct=test"})
+            self.assertEqual(result["user"]["mid"], 123)
+            await self.request("PATCH", "settings", json={"sessdata": "dummy"})
+            self.assertEqual(server.store.data["settings"]["biliJct"], "test")
+            await self.request("PATCH", "settings", json={"sessdata": "different"})
+            self.assertFalse(server.store.data["settings"]["biliJct"])
+        server.stream_url_cache["old"] = {}
+        await self.request("POST", "auth/logout")
+        self.assertFalse(server.public_settings()["hasCookie"])
+        self.assertFalse(server.stream_url_cache)
+
+    async def test_disk_error_restores_memory(self):
+        server = self.s
+        with patch.object(server.store, "save", side_effect=OSError()):
+            async with self.client.patch("/api/tracks/A", json={"title": "changed"}) as response:
+                self.assertEqual(response.status, 500)
+            with self.assertRaises(OSError):
+                server.save_settings({"volume": 0.1})
+        self.assertEqual(server.store.get_track("A")["title"], "A")
+        self.assertEqual(server.store.data["settings"]["volume"], 0.85)
+
+    async def test_stream_cache_expiry_and_capacity(self):
+        server = self.s
+        now = time.time()
+        server.stream_url_cache["expired"] = {"ts": now - server.STREAM_URL_TTL - 1}
+        server.cache_stream_url("first", {"ts": now})
+        self.assertNotIn("expired", server.stream_url_cache)
+        for index in range(server.STREAM_URL_LIMIT):
+            server.cache_stream_url(str(index), {"ts": now})
+        self.assertNotIn("first", server.stream_url_cache)
+        self.assertEqual(len(server.stream_url_cache), server.STREAM_URL_LIMIT)
+
+    async def test_import_concurrency_order_reuse_and_failure(self):
+        active = peak = 0
+        calls = []
+
+        async def resolve(bvid):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            calls.append(bvid)
+            await asyncio.sleep(0.03 if bvid == "first" else 0.005)
+            active -= 1
+            if bvid == "bad":
+                raise ValueError("unavailable")
+            return {"items": [dict(bvid=bvid, cid=1, title=bvid)]}
+
+        self.s.resolve_bilibili_view = resolve
+        items = [dict(bvid=name) for name in ("first", "bad", "second", "first", "third")]
+        result = await self.request("POST", "tracks/import", json={"items": items, "newPlaylistName": "Batch"})
+        self.assertEqual(peak, 3)
+        self.assertEqual(calls.count("first"), 1)
+        self.assertEqual((result["reused"], result["failed"]), (1, 1))
+        self.assertEqual([self.s.store.get_track(tid)["title"] for tid in result["playlist"]["trackIds"]],
+                         ["first", "second", "third"])
+        count = len(self.s.store.data["playlists"])
+        async with self.client.post("/api/tracks/import", json={"items": [{"bvid": "bad"}],
+                                                               "newPlaylistName": "Empty"}) as response:
+            self.assertEqual(response.status, 502)
+        self.assertEqual(len(self.s.store.data["playlists"]), count)
 
     async def test_existing_library_gets_backup_before_first_edit(self):
         s = self.s

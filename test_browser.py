@@ -83,6 +83,34 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.assertEqual(self.errors, [])
 
+    async def test_failed_edits_and_rapid_favorites(self):
+        page = self.page
+        await self.start_track(0)
+        await page.wait_for_function("currentTrack().id === 'A'")
+        attempts = []
+
+        async def save(route):
+            body = route.request.post_data_json
+            if "favorite" in body:
+                attempts.append(body["favorite"])
+                if len(attempts) == 1:
+                    return await route.continue_()
+            await route.fulfill(status=503, json={"error": "offline"})
+
+        await page.route("**/api/tracks/A", save)
+        await page.evaluate("Promise.all([toggleFavorite('A'), toggleFavorite('A')])")
+        self.assertEqual(attempts, [True, False])
+        self.assertTrue(self.s.store.get_track("A")["favorite"])
+        self.assertTrue(await page.evaluate("currentTrack().favorite && state.queue[0].favorite"))
+        await page.evaluate("shiftLyricOffset(0.5)")
+        self.assertEqual(await page.evaluate("state.lyricOffset"), 0)
+        await page.evaluate("openEditTrackModal(currentTrack())")
+        await page.fill("#editTrackTitleInput", "Draft")
+        await page.evaluate("$('confirmEditTrackBtn').onclick()")
+        self.assertTrue(await page.is_visible("#editTrackModal"))
+        self.assertEqual(await page.input_value("#editTrackTitleInput"), "Draft")
+        self.assertEqual(await page.evaluate("currentTrack().title"), "A")
+
     async def start_track(self, index):
         await self.page.locator(".track-row").nth(index).click()
         await self.page.wait_for_function("!audio.paused && audio.readyState >= 2 && !audio.seeking")
