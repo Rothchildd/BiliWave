@@ -64,6 +64,11 @@ html, body {
   opacity: 0.2;
   animation: orbDrift3 20s ease-in-out infinite alternate;
 }
+body:not(.motion-active) .ambient-orb,
+body:not(.motion-active) .sheet-art-wrap.vinyl.playing img,
+body:not(.motion-active) .eq-bars i {
+  animation-play-state: paused;
+}
 .ambient-vignette {
   position: absolute;
   inset: 0;
@@ -1776,6 +1781,13 @@ body.sheet-open .immersive-sheet {
   font-family: inherit;
 }
 .lyric-drawer textarea:focus { border-color: rgba(250, 45, 72, 0.65); }
+.file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+}
 .lyric-paste-actions {
   display: flex;
   align-items: center;

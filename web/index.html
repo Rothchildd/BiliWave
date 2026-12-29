@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BiliWave</title>
   <link rel="icon" type="image/png" href="/icon.png" />
-  <link rel="stylesheet" href="/style.css?v=20261226-2" />
+  <link rel="stylesheet" href="/style.css?v=1.3.0" />
 </head>
 <body>
   <!-- Deep Apple-style Fluid Ambient Mesh -->
@@ -414,7 +414,7 @@
             <span class="lyric-offset-val" id="lyricOffsetVal">0.0s</span>
             <button class="tiny-pill-btn" id="lyricPlusBtn" title="歌词快 0.5 秒">+0.5s</button>
             <button class="tiny-pill-btn" id="lyricSearchToggleBtn" title="搜索候选歌词 / 切换词源（不影响视频播放）">换词</button>
-            <button class="tiny-pill-btn" id="lyricPasteToggleBtn" title="手动粘贴 LRC / SRT / 纯文本歌词">自贴</button>
+            <button class="tiny-pill-btn" id="lyricPasteToggleBtn" title="粘贴歌词或导入、导出 LRC / SRT 文件">自贴 / 文件</button>
           </div>
         </div>
 
@@ -427,6 +427,12 @@
         </div>
 
         <div class="lyric-drawer" id="lyricPasteBar" style="display:none;">
+          <div class="file-actions">
+            <input id="lyricFile" type="file" accept=".lrc,.srt" hidden />
+            <button class="tiny-pill-btn" id="lyricImportBtn">导入 LRC / SRT</button>
+            <button class="tiny-pill-btn" id="lyricLrcBtn">导出 LRC</button>
+            <button class="tiny-pill-btn" id="lyricSrtBtn">导出 SRT</button>
+          </div>
           <textarea id="lyricPasteInput" rows="4" placeholder="粘贴 LRC（[00:12.34] 歌词）、SRT 或纯文本歌词（每行一句）…"></textarea>
           <div class="lyric-paste-actions">
             <span class="lyric-paste-hint">支持逐字 LRC、SRT 和纯文本；分章歌曲请用章内时间</span>
@@ -528,8 +534,8 @@
           <label class="checkbox-row"><input type="checkbox" id="autoSkip">恢复失败后自动跳到下一首</label>
           <div class="sb-desc">最多连续尝试 3 首。听课时建议关闭，避免跳过章节。</div>
           <label class="checkbox-row"><input type="checkbox" id="groupParts">在全部音乐中折叠多分 P 和拆分章节</label>
-          <label class="checkbox-row"><input type="checkbox" id="rememberProgress">记住合集和 10 分钟以上音频的进度</label>
-          <div class="sb-desc">进度仅保存在当前浏览器。关闭后暂停记录与续播，已有进度保留。</div>
+          <label class="checkbox-row"><input type="checkbox" id="rememberProgress">记住当前队列、合集和长音频的播放进度</label>
+          <div class="sb-desc">重启后恢复队列并保持暂停。关闭后仍保留顺序，但不从上次时间续播。进度仅存在当前浏览器。</div>
         </div>
         <div class="setting-block">
           <div class="sb-title">原盘直通输出（Bit-Perfect）</div>
@@ -554,6 +560,22 @@
               <option value="-1">不限制</option>
             </select>
             <button class="pill-action glass pill-sm" id="settingsClearCacheBtn">清理</button>
+          </div>
+        </div>
+        <div class="setting-block">
+          <div class="sb-title">曲库备份与恢复</div>
+          <div class="sb-desc">备份歌曲信息和歌单，不含登录信息、设置、音频及歌词文件。迁移本地歌曲请另行复制 data/local_audio。</div>
+          <div class="file-actions">
+            <button class="pill-action glass pill-sm" id="exportLibraryBtn">导出备份</button>
+            <input id="backupFile" type="file" accept=".json" hidden />
+            <button class="pill-action glass pill-sm" id="importLibraryBtn">选择备份</button>
+            <button class="tiny-pill-btn" id="openDataBtn">打开数据目录</button>
+            <button class="tiny-pill-btn" id="openCacheBtn">打开缓存目录</button>
+          </div>
+          <div id="restoreTools" hidden>
+            <label class="checkbox-row"><input type="checkbox" id="replaceLibrary">覆盖当前曲库（默认合并，保留已有曲目）</label>
+            <p class="sb-desc" id="backupSummary" role="status"></p>
+            <button class="pill-action primary pill-sm" id="restoreLibraryBtn" disabled>确认合并</button>
           </div>
         </div>
         <div class="modal-footer">
@@ -735,6 +757,6 @@
       }
     }, true);
   </script>
-  <script id="playerScript" src="/app.js?v=20261226-2"></script>
+  <script id="playerScript" src="/app.js?v=1.3.0"></script>
 </body>
 </html>

@@ -16,6 +16,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -32,7 +33,7 @@ import qrcode
 import qrcode.image.svg
 
 APP_NAME = "BiliWave"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 HOST = os.environ.get("BILIWAVE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BILIWAVE_PORT", "18790"))
 
@@ -1433,6 +1434,221 @@ async def handle_open_external(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=500)
 
 
+BACKUP_FIELDS = ("id", "source", "bvid", "cid", "page", "title", "artist", "album", "cover",
+                 "duration", "favorite", "trimStart", "trimEnd", "playCount", "addedAt", "isChapter",
+                 "lyricOffset", "quality")
+
+
+def backup_cover(value):
+    cover = image_url(value).split("?")[0].split("#")[0]
+    return cover if re.fullmatch(r"https://(?:[a-z0-9-]+\.)*(?:hdslb\.com|ytimg\.com)/[^\s\\]*",
+                                 cover, re.I | re.ASCII) else ""
+
+
+def youtube_url(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"https?://(?:(?:www\.|music\.|m\.)?youtube\.com|youtu\.be)/[^\s\\]+", value, re.ASCII
+    ):
+        raise ValueError("不支持的外部音源")
+    url = urllib.parse.urlsplit(value)
+    if url.hostname == "youtu.be" or url.path.startswith(("/shorts/", "/live/", "/embed/")):
+        video = url.path.rstrip("/").split("/")[-1]
+    else:
+        video = urllib.parse.parse_qs(url.query).get("v", [""])[0]
+    if not re.fullmatch(r"[\w-]{11}", video, re.ASCII):
+        raise ValueError("无效的 YouTube 视频 ID")
+    return f"https://www.youtube.com/watch?v={video}"
+
+
+def portable_library():
+    tracks = []
+    for track in store.data["tracks"]:
+        item = {key: track[key] for key in BACKUP_FIELDS if key in track}
+        if item.get("cover"):
+            item["cover"] = backup_cover(item["cover"])
+        if track.get("source") == "ytdlp":
+            item["sourceUrl"] = youtube_url(track.get("sourceUrl"))
+        tracks.append(item)
+    playlists = [{key: playlist[key] for key in ("id", "name", "trackIds", "createdAt") if key in playlist}
+                 for playlist in store.data["playlists"]]
+    return {"version": 1, "tracks": tracks, "playlists": playlists}
+
+
+def backup_id(value):
+    if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", value)
+            or value.startswith("preview_") or Path(value).is_reserved()):
+        raise ValueError("备份中的标识无效")
+    return value
+
+
+def backup_track(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("title"), str) or not raw["title"].strip():
+        raise ValueError("无效的曲目")
+    tid = backup_id(raw.get("id"))
+    track = {key: raw[key] for key in BACKUP_FIELDS if key in raw}
+    for key in ("artist", "album", "cover", "quality", "bvid"):
+        if not isinstance(track.get(key, ""), str):
+            raise ValueError("曲目文本字段无效")
+    for key in ("favorite", "isChapter"):
+        if not isinstance(track.get(key, False), bool):
+            raise ValueError("曲目标记无效")
+    for key in ("duration", "trimStart", "trimEnd", "lyricOffset", "addedAt", "playCount", "cid", "page"):
+        value = track.get(key, 0)
+        if type(value) not in (int, float) or not math.isfinite(value) or (key != "lyricOffset" and value < 0):
+            raise ValueError("曲目数值无效")
+        if key in ("cid", "page") and type(value) is not int:
+            raise ValueError("分 P 信息无效")
+    track.setdefault("artist", "")
+    if track.get("trimEnd") and track["trimEnd"] <= track.get("trimStart", 0):
+        raise ValueError("无效的剪辑区间")
+    track["cover"] = backup_cover(track.get("cover", ""))
+    source = track.get("source")
+    if source != "bilibili" and (track.get("bvid") or track.get("cid") or track.get("isChapter")):
+        raise ValueError("来源与分 P 信息不匹配")
+    if source == "bilibili":
+        if not re.fullmatch(r"BV[A-Za-z0-9]{1,20}", track.get("bvid", "")):
+            raise ValueError("无效的 BV 号")
+        track["sourceUrl"] = f"https://www.bilibili.com/video/{track['bvid']}?p={track.get('page') or 1}"
+        if track.get("isChapter"):
+            track["sourceUrl"] += f"&t={int(track.get('trimStart', 0))}"
+    elif source == "local":
+        path = next((LOCAL_AUDIO_DIR / f"{tid}{ext}" for ext in AUDIO_EXTENSIONS
+                     if (LOCAL_AUDIO_DIR / f"{tid}{ext}").is_file()), None)
+        if not path or path.resolve().parent != LOCAL_AUDIO_DIR.resolve() or path.is_symlink():
+            raise ValueError("本机缺少备份引用的本地音频，请先还原 local_audio 目录")
+        track["local_path"] = str(path)
+    elif source == "ytdlp":
+        track["sourceUrl"] = youtube_url(raw.get("sourceUrl"))
+    else:
+        raise ValueError("不支持的外部音源，未修改曲库")
+    update_chapter_duration(track)
+    return track
+
+
+def track_identity(track):
+    if track["source"] == "ytdlp":
+        return "ytdlp", youtube_url(track.get("sourceUrl"))
+    if track["source"] != "bilibili":
+        return track["source"], track["id"]
+    part = track.get("cid") or f"p{track.get('page') or 1}"
+    chapter = (track.get("trimStart"), track.get("trimEnd")) if track.get("isChapter") else None
+    return track["bvid"], part, chapter
+
+
+def plan_import(backup, mode):
+    if (mode not in ("merge", "replace") or not isinstance(backup, dict)
+            or type(backup.get("version")) is not int or backup["version"] != 1):
+        raise ValueError("需要 BiliWave v1 曲库备份")
+    if not all(isinstance(backup.get(key), list) for key in ("tracks", "playlists")) or not backup["tracks"]:
+        raise ValueError("曲库为空或格式错误")
+    merge = mode == "merge"
+    tracks = list(store.data["tracks"]) if merge else []
+    playlists = [dict(item, trackIds=list(item["trackIds"])) for item in store.data["playlists"]] if merge else []
+    by_id = {track["id"]: track for track in store.data["tracks"]}
+    identities = {track_identity(track): track["id"] for track in tracks}
+    shared = {(track.get("bvid"), track.get("cid")): audio_key(track) for track in by_id.values() if track.get("cid")}
+    mapping = {}
+    incoming_ids = set()
+    existing_ids = {tid.lower(): tid for tid in by_id}
+    reused = 0
+    for raw in backup["tracks"]:
+        track = backup_track(raw)
+        tid = track["id"]
+        if tid.lower() in incoming_ids or existing_ids.get(tid.lower(), tid) != tid:
+            raise ValueError("备份中存在重复曲目 ID")
+        incoming_ids.add(tid.lower())
+        identity = track_identity(track)
+        if merge and identity in identities:
+            mapping[tid] = identities[identity]
+            reused += 1
+            continue
+        if tid in by_id and track_identity(by_id[tid]) != identity:
+            if track["source"] == "local":
+                raise ValueError("本地音频 ID 冲突")
+            track["id"] = f"tr_{uuid.uuid4().hex[:10]}"
+        if track.get("cid") and track["source"] == "bilibili":
+            key = shared.setdefault((track["bvid"], track["cid"]), track["id"])
+            if key != track["id"] or track.get("isChapter"):
+                track["cacheKey"] = key
+        mapping[tid] = identities[identity] = track["id"]
+        tracks.append(track)
+    existing = {item["id"]: item for item in playlists}
+    seen = set()
+    for raw in backup["playlists"]:
+        if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not isinstance(raw.get("trackIds"), list):
+            raise ValueError("歌单格式无效")
+        pid = backup_id(raw.get("id"))
+        if not pid.startswith("pl_") or pid in seen:
+            raise ValueError("歌单 ID 无效或重复")
+        seen.add(pid)
+        if any(not isinstance(tid, str) or tid not in mapping for tid in raw["trackIds"]):
+            raise ValueError("歌单引用了不存在的曲目")
+        created = raw.get("createdAt", 0)
+        if not raw["name"].strip() or type(created) is not int or created < 0:
+            raise ValueError("歌单信息无效")
+        playlist = existing.get(pid)
+        if not playlist:
+            playlist = dict(id=pid, name=raw["name"], trackIds=[], createdAt=created)
+            playlists.append(playlist)
+        playlist["trackIds"] = list(dict.fromkeys(playlist["trackIds"] + [mapping[tid] for tid in raw["trackIds"]]))
+    result = {**store.data, "tracks": tracks, "playlists": playlists}
+    return result, {"tracks": len(tracks), "playlists": len(playlists), "reused": reused}
+
+
+async def handle_library_export(request):
+    try:
+        return web.json_response(portable_library(), headers={"Cache-Control": "no-store"})
+    except ValueError:
+        return web.json_response({"error": "曲库中有不支持导出的音源，请检查外部链接"}, status=400)
+
+
+async def handle_library_restore(request):
+    if request.content_type != "application/json" or not request.content_length or request.content_length > 11 * 1024 * 1024:
+        return web.json_response({"error": "请选择有效的 JSON 备份（不超过 10 MB）"}, status=400)
+    try:
+        body = await request.clone(client_max_size=11 * 1024 * 1024).json()
+        if not isinstance(body, dict):
+            raise ValueError("备份格式错误")
+        mode = body.get("mode", "merge")
+        incoming = body.get("backup")
+        result, summary = plan_import(incoming, mode)
+        previous = portable_library()
+        snapshot = json.dumps([previous, incoming, mode], sort_keys=True, ensure_ascii=False, allow_nan=False)
+        revision = hashlib.sha256(snapshot.encode()).hexdigest()
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return web.json_response({"error": "无法导入，请检查备份格式、歌单引用和本地音频是否完整"}, status=400)
+    if request.match_info["action"] == "preview":
+        return web.json_response({**summary, "revision": revision})
+    if body.get("revision") != revision or (mode == "replace" and body.get("confirmReplace") is not True):
+        return web.json_response({"error": "未确认覆盖或曲库已变化，请重新预览"}, status=409)
+    recovery = DATA_DIR / f"before-import-{time.time_ns()}.json"
+    original = store.data
+    try:
+        store._write(previous, recovery)
+    except (OSError, ValueError, TypeError):
+        return web.json_response({"error": "无法写入恢复点，已取消导入"}, status=500)
+    store.data = result
+    try:
+        store.save()
+    except (OSError, ValueError, TypeError, RuntimeError):
+        store.data = original
+        try:
+            store._save_backup()
+        except OSError:
+            pass
+        return web.json_response({"error": "无法保存曲库，已取消导入"}, status=500)
+    return web.json_response({**summary, "recovery": recovery.name})
+
+
+async def handle_open_folder(request):
+    folder = DATA_DIR if request.match_info["folder"] == "data" else DATA_DIR / "cache"
+    try:
+        os.startfile(str(folder))
+    except (AttributeError, OSError):
+        return web.json_response({"error": "无法打开目录，请在 Windows 文件资源管理器中打开 data 文件夹"}, status=500)
+    return web.json_response({"ok": True})
+
+
 async def handle_health(request: web.Request) -> web.Response:
     return web.json_response({
         "ok": True,
@@ -1813,28 +2029,29 @@ def _score_lyric_candidate(track_title: str, track_artist: str, queries: List[st
 
 
 def parse_srt_lines(srt_text: str) -> List[Dict[str, Any]]:
-    ts_re = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->")
+    stamp = r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
+    ts_re = re.compile(stamp + r"\s*-->\s*" + stamp)
+
+    def seconds(parts):
+        hours, minutes, seconds_part, fraction = parts
+        return int(hours) * 3600 + int(minutes) * 60 + int(seconds_part) + int(fraction.ljust(3, "0")) / 1000
+
     blocks = re.split(r"\r?\n\r?\n+", (srt_text or "").strip())
     out: List[Dict[str, Any]] = []
     for blk in blocks:
         rows = [r.strip() for r in blk.splitlines() if r.strip()]
         if not rows:
             continue
-        t_val = None
-        text_start = 0
         for idx, row in enumerate(rows[:2]):
-            m = ts_re.search(row)
-            if m:
-                hh, mm, ss, ms = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
-                frac = int(ms) / (1000.0 if len(ms) == 3 else 100.0 if len(ms) == 2 else 10.0)
-                t_val = round(hh * 3600 + mm * 60 + ss + frac, 3)
-                text_start = idx + 1
-                break
-        if t_val is None:
-            continue
-        body = rows[text_start:]
-        if body:
-            out.append({"time": t_val, "text": body[0], "trans": " ".join(body[1:]) if len(body) > 1 else ""})
+            match = ts_re.search(row)
+            if not match:
+                continue
+            start = seconds(match.groups()[:4])
+            end = seconds(match.groups()[4:])
+            body = rows[idx + 1:]
+            if body and end > start:
+                out.append({"time": start, "end": end, "text": body[0], "trans": " ".join(body[1:])})
+            break
     return out
 
 
@@ -2167,7 +2384,12 @@ async def handle_save_track_lyrics(request: web.Request) -> web.Response:
         is_custom = bool(body.get("custom", True))
     else:
         raw_text = str(body.get("rawText") or "")
-        lines, source_label = parse_custom_lyrics_input(raw_text, float(track.get("duration") or 0))
+        if body.get("format") == "lrc":
+            lines, source_label = parse_lrc_lines(raw_text), "本地 LRC 歌词"
+        elif body.get("format") == "srt":
+            lines, source_label = parse_srt_lines(raw_text), "本地 SRT 字幕"
+        else:
+            lines, source_label = parse_custom_lyrics_input(raw_text, float(track.get("duration") or 0))
         is_custom = True
 
     if not lines:
@@ -2955,6 +3177,9 @@ def create_app() -> web.Application:
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/health", handle_health)
     app.router.add_get("/api/library", handle_get_library)
+    app.router.add_get("/api/library/export", handle_library_export)
+    app.router.add_post("/api/library/{action:preview|restore}", handle_library_restore)
+    app.router.add_post("/api/folder/{folder:data|cache}", handle_open_folder)
     app.router.add_get("/api/auth/status", handle_auth_status)
     app.router.add_post("/api/auth/qr/create", handle_auth_qr_create)
     app.router.add_get("/api/auth/qr/poll", handle_auth_qr_poll)

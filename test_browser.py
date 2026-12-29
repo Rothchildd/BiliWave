@@ -1,5 +1,6 @@
 """Optional UI regression tests. Install playwright and use Edge or Playwright Chromium."""
 import asyncio
+import json
 import unittest
 import wave
 from pathlib import Path
@@ -83,6 +84,132 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.assertEqual(self.errors, [])
+
+    async def test_session_shuffle_chapter_and_duplicate_entries(self):
+        page = self.page
+        await self.start_track(1)
+        await page.evaluate("""async () => {
+          audio.pause();
+          await saveSettings({playMode:'shuffle'});
+          appendQueue([currentTrack()]);
+          moveQueueItem(0, 2);
+          audio.currentTime = 15.25;
+        }""")
+        await page.wait_for_function("!audio.seeking && readPreference('queue').seconds >= 15")
+        order = await page.evaluate("state.queue.map(item => item.id)")
+        requests = []
+        page.on("request", lambda request: requests.append(request.url))
+        await page.reload()
+        await page.wait_for_function("state.currentTrackId === 'B'")
+        self.assertEqual(await page.evaluate("state.queue.map(item => item.id)"), order)
+        self.assertEqual(await page.evaluate("state.originalQueue.map(item => item.id)"), ["A", "B", "C", "B"])
+        self.assertTrue(await page.evaluate("""audio.paused && !audio.src && !state.isPlaying &&
+            playbackMode() === 'shuffle' && state.currentIndex === 2 && $('curTimeText').textContent === '0:05'"""))
+        self.assertFalse(any("/api/stream/" in url for url in requests))
+        await page.click("#playPauseBtn")
+        await page.wait_for_function("!audio.paused && !audio.seeking && audio.currentTime >= 15.2")
+        self.assertLess(await page.evaluate("audio.currentTime"), 17)
+        await page.click("#playModeBtn")
+        self.assertTrue(await page.evaluate("state.currentIndex === 1 && state.queue[1].id === 'B'"))
+
+    async def test_session_ignores_preview_missing_and_invalid_entries(self):
+        page = self.page
+        await self.start_track(0)
+        await page.evaluate("previewItem({bvid:'BV1234567890',cid:7,title:'Preview'})")
+        await page.wait_for_function("currentTrack()?.preview && !audio.paused")
+        self.s.store.data["tracks"].pop()
+        await page.reload()
+        await page.wait_for_function("state.currentTrackId === 'A'")
+        self.assertEqual(await page.evaluate("state.queue.map(track => track.id)"), ["A", "B"])
+        self.s.store.data["tracks"].pop(0)
+        await page.reload()
+        await page.wait_for_selector(".track-row")
+        self.assertTrue(await page.evaluate("!state.currentTrackId && !state.queue.length"))
+        await page.evaluate("writePreference('queue', {ids:['B'],order:[2],index:0,mode:'once',seconds:16})")
+        await page.reload()
+        await page.wait_for_selector(".track-row")
+        self.assertTrue(await page.evaluate("!state.currentTrackId && !state.queue.length"))
+
+    async def test_idle_stops_frames_and_watchdog(self):
+        page = self.page
+        self.assertTrue(await page.evaluate("rafId === null && watchdog === null"))
+        await self.start_track(0)
+        await page.click("#toggleNowPlayingBtn")
+        await page.click("#toggleVisBtn")
+        await page.wait_for_function("rafId !== null && watchdog !== null")
+        await page.evaluate("audio.pause()")
+        await page.wait_for_function("rafId === null && watchdog === null")
+        self.assertEqual(await page.locator(".ambient-orb").first.evaluate(
+            "element => getComputedStyle(element).animationPlayState"), "paused")
+        await page.evaluate("togglePlayPause()")
+        await page.wait_for_function("rafId !== null && watchdog !== null")
+        await page.click("#closeSheetBtn")
+        self.assertTrue(await page.evaluate("rafId === null && watchdog !== null && !audio.paused"))
+
+    async def download_text(self, button):
+        async with self.page.expect_download() as event:
+            await self.page.click(button)
+        download = await event.value
+        return (await download.path()).read_text("utf-8")
+
+    async def test_library_file_preview_merge_and_confirm_replace(self):
+        page = self.page
+        await self.start_track(0)
+        await page.click("#openSettingsBtn")
+        backup = json.loads(await self.download_text("#exportLibraryBtn"))
+        self.assertNotIn("settings", backup)
+        backup["tracks"] = [dict(backup["tracks"][0], id="D", bvid="BVD", title="New")]
+        backup["playlists"] = []
+        file = {"name": "test.json", "mimeType": "application/json", "buffer": json.dumps(backup).encode()}
+        await page.set_input_files("#backupFile", file)
+        await page.wait_for_selector("#restoreLibraryBtn:enabled")
+        self.assertIn("4 首", await page.inner_text("#backupSummary"))
+        self.assertEqual(len(self.s.store.data["tracks"]), 3)
+        await page.click("#restoreLibraryBtn")
+        await page.wait_for_function("state.tracks.length === 4")
+        self.assertTrue(await page.evaluate("!audio.paused && state.currentTrackId === 'A'"))
+        await page.click("#openSettingsBtn")
+        await page.set_input_files("#backupFile", file)
+        await page.check("#replaceLibrary")
+        await page.wait_for_selector("#restoreLibraryBtn:enabled")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        await page.click("#restoreLibraryBtn")
+        self.assertEqual(len(self.s.store.data["tracks"]), 4)
+        page.once("dialog", lambda dialog: dialog.accept())
+        await page.click("#restoreLibraryBtn")
+        await page.wait_for_function("state.tracks.length === 1 && state.tracks[0].id === 'D'")
+        self.assertTrue(await page.evaluate("audio.paused && !state.queue.length && !readPreference('queue')"))
+        self.assertEqual(len(list(self.s.DATA_DIR.glob("before-import-*"))), 2)
+
+    async def test_lyrics_file_round_trip_on_chapter(self):
+        page = self.page
+        await self.start_track(1)
+        await page.evaluate("audio.pause()")
+        await page.click("#toggleNowPlayingBtn")
+
+        async def choose(name, text):
+            if not await page.is_visible("#lyricImportBtn"):
+                await page.click("#lyricPasteToggleBtn")
+            async with page.expect_file_chooser() as event:
+                await page.click("#lyricImportBtn")
+            await (await event.value).set_files({"name": name, "mimeType": "text/plain", "buffer": text.encode()})
+
+        lrc = "[00:01.250]<00:01.250>甲<00:02.000>乙\n[00:01.250]AB\n"
+        await choose("chapter.lrc", lrc)
+        await page.wait_for_function("state.lyricSource.includes('LRC')")
+        await page.click("#lyricPasteToggleBtn")
+        self.assertEqual(await self.download_text("#lyricLrcBtn"), lrc)
+        self.assertIn("00:00:01,250 --> 00:00:12,000", await self.download_text("#lyricSrtBtn"))
+        page.on("dialog", lambda dialog: dialog.accept())
+        srt = "1\n00:00:02,345 --> 00:00:04,500\n字幕\ntext\n"
+        await choose("chapter.srt", srt)
+        await page.wait_for_function("state.lyricSource.includes('SRT')")
+        await page.click("#lyricPasteToggleBtn")
+        self.assertEqual(await self.download_text("#lyricSrtBtn"), srt)
+        async with page.expect_response("**/B/lyrics") as event:
+            await choose("broken.lrc", "invalid")
+        self.assertEqual((await event.value).status, 400)
+        self.assertEqual(await self.download_text("#lyricSrtBtn"), srt)
 
     async def test_failed_edits_and_rapid_favorites(self):
         page = self.page

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,6 +29,117 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.request(method, "/api/" + path, **opts) as response:
             self.assertEqual(response.status, 200, await response.text())
             return await response.json()
+
+    async def test_portable_backup_round_trip(self):
+        server = self.s
+        server.store.data["settings"].update(sessdata="secret", user={"name": "secret"})
+        server.store.get_track("root").update(cover="//i0.hdslb.com/p.jpg?key=secret", directUrl="secret")
+        local = server.LOCAL_AUDIO_DIR / "tr_local.mp3"
+        local.touch()
+        server.store.data["tracks"].extend([
+            dict(id="tr_local", title="Local", source="local", local_path=str(local)),
+            dict(id="tr_video", title="Video", source="ytdlp", sourceUrl="https://youtu.be/abcdefghijk?si=secret"),
+        ])
+        backup = await self.request("GET", "library/export")
+        self.assertNotIn("secret", json.dumps(backup))
+        self.assertNotIn("local_path", json.dumps(backup))
+        self.assertNotIn("settings", backup)
+        self.assertNotIn("cacheKey", backup["tracks"][0])
+        backup["tracks"][-2]["local_path"] = "../ignored"
+        backup["settings"] = {"sessdata": "new"}
+        payload = dict(backup=backup, mode="replace")
+        preview = await self.request("POST", "library/preview", json=payload)
+        payload.update(revision=preview["revision"])
+        async with self.client.post("/api/library/restore", json=payload) as response:
+            self.assertEqual(response.status, 409)
+        self.assertFalse(list(server.DATA_DIR.glob("before-import-*")))
+        payload.update(confirmReplace=True)
+        result = await self.request("POST", "library/restore", json=payload)
+        recovery = json.loads((server.DATA_DIR / result["recovery"]).read_text("utf-8"))
+        self.assertNotIn("secret", json.dumps(recovery))
+        self.assertEqual(server.store.data["settings"]["sessdata"], "secret")
+        self.assertEqual(server.store.get_track("tr_local")["local_path"], str(local))
+        self.assertEqual(server.store.get_track("tr_video")["sourceUrl"], "https://www.youtube.com/watch?v=abcdefghijk")
+        self.assertEqual(server.store.get_track("A")["cacheKey"], "root")
+        self.assertEqual(server.store.get_track("A")["duration"], 180)
+        self.assertEqual(server.plan_import(recovery, "replace")[1]["tracks"], 5)
+
+    async def test_merge_remaps_ids_and_protects_changes_after_preview(self):
+        server = self.s
+        before = server.LIBRARY_FILE.read_bytes()
+        backup = await self.request("GET", "library/export")
+        backup["tracks"] = [dict(backup["tracks"][1], id="other", title="renamed"),
+                            dict(backup["tracks"][0], id="B", cid=22)]
+        backup["playlists"][0]["trackIds"] = ["other", "B"]
+        payload = dict(backup=backup)
+        preview = await self.request("POST", "library/preview", json=payload)
+        self.assertEqual((preview["tracks"], preview["reused"]), (4, 1))
+        self.assertEqual(server.store.data["playlists"][0]["trackIds"], ["A", "B"])
+        self.assertEqual(server.LIBRARY_FILE.read_bytes(), before)
+        server.store.get_track("A")["favorite"] = True
+        payload["revision"] = preview["revision"]
+        async with self.client.post("/api/library/restore", json=payload) as response:
+            self.assertEqual(response.status, 409)
+        preview = await self.request("POST", "library/preview", json=payload)
+        payload["revision"] = preview["revision"]
+        result = await self.request("POST", "library/restore", json=payload)
+        self.assertTrue(server.store.get_track("A")["favorite"])
+        self.assertEqual(server.store.get_track("A")["title"], "A")
+        self.assertEqual(server.store.get_track("B")["cid"], 1)
+        ids = server.store.data["playlists"][0]["trackIds"]
+        self.assertEqual(ids[:2], ["A", "B"])
+        self.assertEqual(server.store.get_track(ids[-1])["cid"], 22)
+        old = json.loads((server.DATA_DIR / result["recovery"]).read_text("utf-8"))
+        self.assertEqual(len(old["tracks"]), 3)
+        self.assertEqual(server.plan_import(backup, "merge")[1]["reused"], 2)
+
+    async def test_invalid_backup_and_write_failure_leave_library_intact(self):
+        server = self.s
+        before = server.LIBRARY_FILE.read_bytes()
+        backup = await self.request("GET", "library/export")
+        first = backup["tracks"][0]
+        for changes in (dict(id="../bad"), dict(id="A"), dict(duration=float("nan")),
+                        dict(source="local", bvid="", cid=0, local_path=str(server.LIBRARY_FILE)),
+                        dict(source="ytdlp", bvid="", cid=0, sourceUrl="https://youtube.com@localhost/abcdefghijk"),
+                        dict(source="local", bvid="<bad>"), dict(id="preview_abc")):
+            backup["tracks"][0] = dict(first, **changes)
+            async with self.client.post("/api/library/preview", json={"backup": backup}) as response:
+                self.assertEqual(response.status, 400)
+        backup["tracks"] = [first]
+        payload = dict(backup=backup, mode="replace", confirmReplace=True)
+        async with self.client.post("/api/library/preview", json=payload) as response:
+            self.assertEqual(response.status, 400)
+        backup["playlists"] = []
+        preview = await self.request("POST", "library/preview", json=payload)
+        payload["revision"] = preview["revision"]
+        previous_backup = server.store.backup.read_bytes()
+        write = server.store._write
+
+        def fail_main_write(data, path=None):
+            if path is None:
+                raise OSError("disk full")
+            write(data, path)
+
+        with patch.object(server.store, "_write", side_effect=OSError("no recovery point")):
+            async with self.client.post("/api/library/restore", json=payload) as response:
+                self.assertEqual(response.status, 500)
+        self.assertFalse(list(server.DATA_DIR.glob("before-import-*")))
+        with patch.object(server.store, "_write", side_effect=fail_main_write):
+            async with self.client.post("/api/library/restore", json=payload) as response:
+                self.assertEqual(response.status, 500)
+        self.assertEqual(len(server.store.data["tracks"]), 3)
+        self.assertEqual(server.LIBRARY_FILE.read_bytes(), before)
+        self.assertEqual(server.store.backup.read_bytes(), previous_backup)
+
+    async def test_open_only_known_folders(self):
+        with patch.object(self.s.os, "startfile", create=True) as open_folder:
+            await self.request("POST", "folder/data")
+            open_folder.assert_called_once_with(str(self.s.DATA_DIR))
+            await self.request("POST", "folder/cache")
+            open_folder.assert_called_with(str(self.s.DATA_DIR / "cache"))
+            async with self.client.post("/api/folder/other") as response:
+                self.assertIn(response.status, (404, 405))
+            self.assertEqual(open_folder.call_count, 2)
 
     async def test_wbi_spaces_and_media_compatibility(self):
         server = self.s

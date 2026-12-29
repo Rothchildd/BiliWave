@@ -148,14 +148,20 @@ function mountVisualizerIfEnabled() {
   syncAudioProcessing();
 }
 
-function startVisualizerLoop() {
-  if (rafId) return;
+function syncAnimations() {
+  const playing = !document.hidden && !audio.paused && state.isPlaying;
+  document.body.classList.toggle("motion-active", playing);
+  if (!playing || !state.settings.visualizer || !state.sheetOpen) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+    return;
+  }
+  if (rafId !== null) return;
   const canvas = $("visCanvas");
   const ctx = canvas.getContext("2d");
 
   function draw() {
     rafId = requestAnimationFrame(draw);
-    if (!state.settings.visualizer || !state.sheetOpen) return;
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
@@ -198,6 +204,8 @@ function startVisualizerLoop() {
   }
   draw();
 }
+
+document.addEventListener("visibilitychange", syncAnimations);
 
 function fmtTime(sec) {
   if (!isFinite(sec) || sec < 0) return "0:00";
@@ -461,7 +469,7 @@ function hotReloadCurrentStream(recovering = false) {
   if (!recovering) aacFallback = false;
   cancelRecovery();
   const tid = state.currentTrackId;
-  if (!tid) return;
+  if (!tid || restoredQueue) return;
   resumePosition = resumePosition || audio.currentTime || 0;
   const shouldPlay = recovering || !audio.paused;
   lastProgressAt = performance.now();
@@ -594,7 +602,67 @@ function finishTrack() {
   playNext(false);
 }
 
-window.addEventListener("pagehide", () => saveBookmark(true));
+let restoredQueue = false;
+let lastQueueSave = 0;
+
+function saveQueue() {
+  const track = currentTrack();
+  if (!track || track.preview || state.queue[state.currentIndex]?.id !== track.id) return;
+  const original = state.originalQueue.filter(item => !item.preview);
+  const indices = new Map(original.map((item, index) => [item, index]));
+  const queue = state.queue.filter(item => indices.has(item));
+  const index = queue.indexOf(state.queue[state.currentIndex]);
+  if (index < 0) return;
+  const seconds = state.settings.rememberProgress && track.id !== finishedTrackId
+    ? resumePosition || audio.currentTime : 0;
+  writePreference("queue", {
+    ids: original.map(item => item.id), order: queue.map(item => indices.get(item)), index,
+    seconds, mode: state.settings.playMode, collection: collectionMode,
+  });
+  lastQueueSave = performance.now();
+}
+
+function restoreQueue() {
+  const saved = readPreference("queue");
+  if (!Array.isArray(saved?.ids) || !Array.isArray(saved.order) ||
+      saved.ids.length !== saved.order.length || !Number.isInteger(saved.index) ||
+      !Number.isFinite(saved.seconds) || !["sequence", "single", "shuffle", "once"].includes(saved.mode) ||
+      new Set(saved.order).size !== saved.ids.length ||
+      saved.order.some(index => !Number.isInteger(index) || index < 0 || index >= saved.ids.length)) return;
+  const library = new Map(state.tracks.map(track => [track.id, track]));
+  const entries = saved.ids.map(id => {
+    const track = library.get(id);
+    return track && !track.preview && !id.startsWith("preview_") ? { ...track } : null;
+  });
+  const active = entries[saved.order[saved.index]];
+  if (!active) return;
+  state.originalQueue = entries.filter(Boolean);
+  state.queue = saved.order.map(index => entries[index]).filter(Boolean);
+  state.currentIndex = state.queue.indexOf(active);
+  state.currentTrackId = active.id;
+  state.settings.playMode = saved.mode;
+  collectionMode = saved.collection === true;
+  const start = active.trimStart || 0;
+  const end = active.trimEnd || (active.isChapter ? start : 0) + (active.duration || 0);
+  resumePosition = state.settings.rememberProgress && saved.seconds >= start && (!end || saved.seconds < end)
+    ? saved.seconds : start;
+  restoredQueue = true;
+  state.lyricOffset = active.lyricOffset || 0;
+  renderLyricsDOM("点击播放继续收听并加载歌词");
+  updateSystemMediaSession(active);
+  updatePlayModeUI();
+  renderAll();
+  renderProgress();
+  $("durTimeText").textContent = fmtTime(active.duration);
+}
+
+function saveSession() {
+  saveBookmark(true);
+  saveQueue();
+}
+
+window.addEventListener("pagehide", saveSession);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveSession(); });
 
 function groupingEnabled() {
   return state.view === "all" && !state.search && state.settings.groupParts;
@@ -906,6 +974,7 @@ function renderStage() {
 }
 
 function renderSheet() {
+  syncAnimations();
   if (state.sheetOpen) stopHoverPreview();
   const sheet = $("immersiveSheet");
   const opening = state.sheetOpen && !sheet.classList.contains("open");
@@ -1493,6 +1562,7 @@ function moveQueueItem(from, to) {
   state.queue.splice(to, 0, moved);
   state.currentIndex = state.queue.indexOf(active);
   if (playbackMode() !== "shuffle") state.originalQueue = state.queue.slice();
+  saveQueue();
   renderSheet();
 }
 
@@ -1501,11 +1571,13 @@ function appendQueue(tracks, next = false) {
   const active = state.queue[state.currentIndex];
   state.originalQueue.splice(next ? state.originalQueue.indexOf(active) + 1 : state.originalQueue.length, 0, ...entries);
   state.queue.splice(next ? state.currentIndex + 1 : state.queue.length, 0, ...entries);
+  saveQueue();
   renderSheet();
 }
 
 function playTrackFromList(list, idx, ordered = false) {
   if (!list.length) return;
+  if (list[idx]?.preview) saveQueue();
   if (state.view === "local_search") rememberSearch(state.search, "local");
   collectionMode = ordered;
   updatePlayModeUI();
@@ -1535,12 +1607,22 @@ function removeFromQueue(tid) {
   state.queue = state.queue.filter((t) => t.id !== tid);
   if (state.currentTrackId !== tid) {
     if (state.currentIndex >= 0) state.currentIndex = before;
+    saveQueue();
     return;
   }
   const playing = !audio.paused;
-  cancelRecovery();
-  state.currentTrackId = null;
+  clearCurrentTrack();
   state.currentIndex = before - 1;
+  if (playing && state.queue.length) playQueueIndex(before);
+}
+
+function clearCurrentTrack() {
+  cancelRecovery();
+  restoredQueue = false;
+  resumePosition = 0;
+  writePreference("queue", null);
+  state.currentTrackId = null;
+  state.currentIndex = -1;
   audio.pause();
   audio.removeAttribute("src");
   audio.load();
@@ -1551,7 +1633,6 @@ function removeFromQueue(tid) {
   state.lyrics = [];
   $("lyricsScroll").innerHTML = "";
   if ("mediaSession" in navigator) navigator.mediaSession.metadata = null;
-  if (playing && state.queue.length) playQueueIndex(before);
 }
 
 function streamUrl(tid) {
@@ -1571,11 +1652,13 @@ async function playQueueIndex(idx, skipping = false) {
 
   state.currentIndex = idx;
   const track = state.queue[idx];
+  const resumeAt = restoredQueue && track.id === state.currentTrackId ? resumePosition : bookmarkFor(track);
   state.currentTrackId = track.id;
+  restoredQueue = false;
   aacFallback = false;
   cancelRecovery();
   recoveryAttempts = lastPosition = 0;
-  resumePosition = bookmarkFor(track);
+  resumePosition = resumeAt;
   lastProgressAt = performance.now();
   state.isLoading = true;
   renderAll();
@@ -1585,6 +1668,7 @@ async function playQueueIndex(idx, skipping = false) {
   }
   audio.src = streamUrl(track.id);
   audio.load();
+  saveQueue();
   fetchCurrentTrackQualities(track.id);
   loadTrackLyrics(track.id);
   updateSystemMediaSession(track);
@@ -1626,6 +1710,7 @@ async function refreshLibraryMeta() {
 }
 
 function togglePlayPause() {
+  if (restoredQueue) return playQueueIndex(state.currentIndex);
   if (!state.currentTrackId) {
     if (state.queue.length) return playQueueIndex(state.currentIndex + 1);
     const list = getVisibleTracks();
@@ -1677,6 +1762,9 @@ function playPrev() {
 function playbackWindow() {
   const track = currentTrack();
   const start = track?.isChapter ? track.trimStart || 0 : 0;
+  if (restoredQueue) {
+    return { start, duration: track.duration || 0, position: Math.max(0, resumePosition - start) };
+  }
   const end = track?.isChapter && track.trimEnd > start ? track.trimEnd : audio.duration;
   const duration = Math.max(0, Math.min(end, audio.duration) - start) || 0;
   const position = Math.min(duration, Math.max(0, audio.currentTime - start));
@@ -1685,7 +1773,12 @@ function playbackWindow() {
 
 function seekWithinTrack(seconds) {
   const { start, duration } = playbackWindow();
-  if (duration) audio.currentTime = start + Math.min(duration, Math.max(0, seconds));
+  if (!duration) return;
+  const target = start + Math.min(duration, Math.max(0, seconds));
+  if (restoredQueue) {
+    resumePosition = target;
+    renderProgress();
+  } else audio.currentTime = target;
 }
 
 function updateTrimProgressMarkers() {
@@ -1705,6 +1798,7 @@ function updateTrimProgressMarkers() {
 }
 
 audio.addEventListener("play", () => {
+  if (watchdog === null) watchdog = setInterval(checkPlayback, 1000);
   finishedTrackId = null;
   lastProgressAt = performance.now();
   state.isPlaying = true;
@@ -1718,14 +1812,16 @@ audio.addEventListener("play", () => {
   renderAll();
 });
 audio.addEventListener("pause", () => {
-  saveBookmark(true);
+  clearInterval(watchdog);
+  watchdog = null;
+  saveSession();
   state.isLoading = recoveryTimer !== null;
   state.isPlaying = false;
   if (!mvVideo.paused) mvVideo.pause();
   renderAll();
 });
 audio.addEventListener("seeked", () => {
-  saveBookmark(true);
+  saveSession();
   if (state.mvMode && state.sheetOpen && mvVideo.src && mvVideo.readyState >= 1) {
     mvVideo.currentTime = audio.currentTime || 0;
   }
@@ -1733,6 +1829,7 @@ audio.addEventListener("seeked", () => {
 function playbackFailed(message) {
   cancelRecovery();
   state.isPlaying = state.isLoading = false;
+  syncAnimations();
   const atEnd = playbackMode() === "once" && state.currentIndex === state.queue.length - 1;
   if (state.settings.autoSkip && !atEnd && ++consecutiveFailures < Math.min(3, state.queue.length)) {
     showToast("播放失败，稍后跳到下一首");
@@ -1753,7 +1850,8 @@ function recoverPlayback() {
 }
 
 // A stalled download can still have buffered audio. Only reload if playback stops advancing.
-setInterval(() => {
+let watchdog = null;
+function checkPlayback() {
   if (!state.currentTrackId || audio.paused || audio.ended || audio.error || isDraggingProgress) return;
   const now = performance.now();
   if (audio.currentTime !== lastPosition && !resumePosition) {
@@ -1763,7 +1861,7 @@ setInterval(() => {
   } else if (now - lastProgressAt >= 15000) {
     recoverPlayback();
   }
-}, 1000);
+}
 
 audio.addEventListener("error", () => {
   if (!audio.error || !state.currentTrackId) return;
@@ -1791,7 +1889,7 @@ audio.addEventListener("error", () => {
   }
 });
 audio.addEventListener("waiting", () => { state.isLoading = !audio.paused; renderDock(); });
-audio.addEventListener("playing", () => { state.isLoading = false; state.isPlaying = true; renderDock(); });
+audio.addEventListener("playing", () => { state.isLoading = false; state.isPlaying = true; syncAnimations(); renderDock(); });
 audio.addEventListener("loadedmetadata", () => {
   const track = currentTrack();
   const { duration } = playbackWindow();
@@ -1814,6 +1912,14 @@ audio.addEventListener("loadedmetadata", () => {
 });
 
 let isDraggingProgress = false;
+function renderProgress() {
+  const { position, duration } = playbackWindow();
+  const pct = duration ? (position / duration) * 100 : 0;
+  $("progressFill").style.width = `${pct}%`;
+  $("progressThumb").style.left = `${pct}%`;
+  $("curTimeText").textContent = fmtTime(position);
+}
+
 audio.addEventListener("timeupdate", () => {
   if (!audio.duration) return;
   const track = currentTrack();
@@ -1821,13 +1927,8 @@ audio.addEventListener("timeupdate", () => {
     if (audio.currentTime >= track.trimEnd) { finishTrack(); return; }
   }
   saveBookmark();
-  if (!isDraggingProgress) {
-    const { position, duration } = playbackWindow();
-    const pct = duration ? (position / duration) * 100 : 0;
-    $("progressFill").style.width = `${pct}%`;
-    $("progressThumb").style.left = `${pct}%`;
-    $("curTimeText").textContent = fmtTime(position);
-  }
+  if (performance.now() - lastQueueSave >= 5000) saveQueue();
+  if (!isDraggingProgress) renderProgress();
   syncLyricsProgress(audio.currentTime);
   updateMediaSessionPosition();
   if (state.mvMode && state.sheetOpen && mvVideo.readyState >= 2 && !audio.paused) {
@@ -2055,7 +2156,7 @@ function renderLyricsDOM(emptyMsg = "") {
         const { duration } = playbackWindow();
         seekWithinTrack(Math.min(line.time - state.lyricOffset, duration - 0.05));
         resumeLyricFollow();
-        if (audio.paused) audio.play().catch(() => {});
+        if (audio.paused) togglePlayPause();
       }
     };
     box.appendChild(div);
@@ -2188,7 +2289,7 @@ function updateSystemMediaSession(track) {
       album: track.album || "BiliWave",
       artwork: [{ src: artUrl, sizes: "512x512", type: "image/jpeg" }],
     });
-    navigator.mediaSession.setActionHandler("play", () => audio.play().catch(() => {}));
+    navigator.mediaSession.setActionHandler("play", () => { if (audio.paused) togglePlayPause(); });
     navigator.mediaSession.setActionHandler("pause", () => {
       if (recoveryTimer !== null) togglePlayPause();
       else audio.pause();
@@ -2789,6 +2890,7 @@ window.addEventListener("drop", (e) => {
 // Settings Modal
 const playbackOptions = ["autoSkip", "rememberProgress", "groupParts"].filter(option => $(option));
 function openSettingsModal() {
+  resetBackup();
   for (const option of playbackOptions) $(option).checked = state.settings[option];
   $("settingsModal").style.display = "grid";
   $("sessdataInput").value = "";
@@ -2799,7 +2901,10 @@ function openSettingsModal() {
   $("settingsCacheDesc").textContent = `当前已缓存 ${state.cache.cachedCount} 首（${fmtBytes(state.cache.cachedBytes)}）`;
 }
 $("openSettingsBtn").onclick = openSettingsModal;
-const closeSettings = () => ($("settingsModal").style.display = "none");
+function closeSettings() {
+  resetBackup();
+  $("settingsModal").style.display = "none";
+}
 $("closeSettingsModalBtn").onclick = closeSettings;
 $("cancelSettingsBtn").onclick = closeSettings;
 $("saveSettingsBtn").onclick = async () => {
@@ -2815,6 +2920,11 @@ $("saveSettingsBtn").onclick = async () => {
   }).catch(() => null);
   if (!res) return showToast("设置保存失败，请重试");
   for (const option of playbackOptions) state.settings[option] = patch[option];
+  if (!state.settings.rememberProgress && restoredQueue) {
+    resumePosition = currentTrack().trimStart || 0;
+    renderProgress();
+  }
+  saveQueue();
   state.settings.maxCacheMB = maxCacheMB;
   renderStage();
   state.settings.autoCache = maxCacheMB !== 0;
@@ -2830,6 +2940,106 @@ $("saveSettingsBtn").onclick = async () => {
   closeSettings();
   showToast("已保存播放与曲库设置");
 };
+
+function downloadText(name, contents, type = "text/plain") {
+  const link = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([contents], { type: `${type};charset=utf-8` }));
+  link.href = url;
+  link.download = name.replace(/[\\/:*?"<>|]/g, "_");
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+for (const [button, folder] of [["openDataBtn", "data"], ["openCacheBtn", "cache"]]) {
+  $(button)?.addEventListener("click", () => {
+    api(`/api/folder/${folder}`, { method: "POST" }).catch(error => showToast(error.message));
+  });
+}
+
+$("exportLibraryBtn")?.addEventListener("click", async () => {
+  try {
+    const backup = await api("/api/library/export");
+    if (!backup.tracks?.length) return showToast("曲库为空，暂无歌曲可导出");
+    const date = new Date().toISOString().slice(0, 10);
+    downloadText(`BiliWave-${date}.json`, JSON.stringify(backup), "application/json");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+
+let backupRequest = 0;
+let pendingBackup = null;
+
+function resetBackup() {
+  backupRequest++;
+  pendingBackup = null;
+  if (!$("restoreTools")) return;
+  $("backupFile").value = "";
+  $("restoreTools").hidden = true;
+  $("replaceLibrary").checked = false;
+}
+
+function sendBackup(action, payload) {
+  return api(`/api/library/${action}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+  });
+}
+
+async function previewBackup() {
+  const request = ++backupRequest;
+  const file = $("backupFile").files[0];
+  const mode = $("replaceLibrary").checked ? "replace" : "merge";
+  const button = $("restoreLibraryBtn");
+  pendingBackup = null;
+  $("restoreTools").hidden = !file;
+  if (!file) return;
+  button.disabled = true;
+  button.textContent = mode === "merge" ? "确认合并" : "覆盖恢复…";
+  $("backupSummary").textContent = "正在检查备份…";
+  try {
+    if (file.size > 10 * 1024 * 1024) throw new Error("备份不能超过 10 MB");
+    const backup = JSON.parse(await file.text());
+    const preview = await sendBackup("preview", { backup, mode });
+    if (request !== backupRequest) return;
+    pendingBackup = { backup, mode, revision: preview.revision };
+    $("backupSummary").textContent = `${file.name}：${backup.tracks.length} 首、${backup.playlists.length} 个歌单。` +
+      `导入后共 ${preview.tracks} 首、${preview.playlists} 个歌单，复用 ${preview.reused} 首。导入前会自动保存恢复点。`;
+    button.disabled = false;
+  } catch (error) {
+    if (request === backupRequest) $("backupSummary").textContent = error instanceof SyntaxError ? "JSON 格式错误" : error.message;
+  }
+}
+
+$("importLibraryBtn")?.addEventListener("click", () => {
+  resetBackup();
+  $("backupFile").click();
+});
+$("backupFile")?.addEventListener("change", previewBackup);
+$("replaceLibrary")?.addEventListener("change", previewBackup);
+$("restoreLibraryBtn")?.addEventListener("click", async () => {
+  if (!pendingBackup) return;
+  const replace = pendingBackup.mode === "replace";
+  if (replace && !confirm("确定覆盖当前曲库和歌单吗？当前播放队列将清空，登录和设置保留。")) return;
+  $("restoreLibraryBtn").disabled = $("replaceLibrary").disabled = $("importLibraryBtn").disabled = true;
+  try {
+    const result = await sendBackup("restore", { ...pendingBackup, confirmReplace: replace });
+    if (replace) {
+      saveBookmark(true);
+      clearCurrentTrack();
+      state.queue = [];
+      state.originalQueue = [];
+      collectionMode = false;
+      switchView("all");
+    }
+    closeSettings();
+    await loadLibrary();
+    showToast(`已导入，恢复点：data/${result.recovery}`);
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    $("replaceLibrary").disabled = $("importLibraryBtn").disabled = false;
+  }
+});
 
 // QR Login Modal Flow
 let qrPollTimer = null;
@@ -3058,6 +3268,7 @@ function updatePlayModeUI() {
 async function saveSettings(patch) {
   if (patch.playMode) changeQueueMode(patch.playMode);
   Object.assign(state.settings, patch);
+  if (patch.playMode) saveQueue();
   return api("/api/settings", {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -3222,6 +3433,7 @@ $("toggleVisBtn").onclick = () => {
   saveSettings({ visualizer: next });
   if (next) mountVisualizerIfEnabled();
   updateAudioModeUI();
+  syncAnimations();
   showToast(next ? "已开启 60fps 声波频谱" : "已关闭频谱（下次切歌恢复纯原盘直通）");
 };
 
@@ -3372,6 +3584,57 @@ $("lyricPasteToggleBtn").onclick = () => {
   }
 };
 $("lyricPasteCancelBtn").onclick = () => { $("lyricPasteBar").style.display = "none"; };
+$("lyricImportBtn")?.addEventListener("click", () => {
+  if (!currentTrack() || currentTrack().preview) return showToast("请先选择曲库中的歌曲");
+  $("lyricFile").dataset.track = state.currentTrackId;
+  $("lyricFile").click();
+});
+$("lyricFile")?.addEventListener("change", async event => {
+  const input = event.target;
+  const file = input.files[0];
+  const tid = input.dataset.track;
+  input.value = "";
+  if (!file) return;
+  const format = file.name.match(/\.(lrc|srt)$/i)?.[1].toLowerCase();
+  if (!format || file.size > 2 * 1024 * 1024) return showToast("请选择不超过 2 MB 的 LRC 或 SRT 文件");
+  try {
+    const rawText = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+    if (state.currentTrackId !== tid) return showToast("歌曲已切换，请重新导入");
+    if (state.lyrics.length && !confirm("用本地文件替换当前歌词吗？")) return;
+    await saveLyrics(tid, { rawText, format });
+  } catch {
+    showToast("无法读取，请使用 UTF-8 编码的歌词文件");
+  }
+});
+
+function lyricStamp(seconds, format) {
+  const millis = Math.max(0, Math.round(seconds * 1000));
+  const pad = value => String(value).padStart(2, "0");
+  const minutes = Math.floor(millis / 60000);
+  const stamp = `${pad(format === "srt" ? minutes % 60 : minutes)}:${pad(Math.floor(millis / 1000) % 60)}`;
+  const fraction = String(millis % 1000).padStart(3, "0");
+  return format === "srt" ? `${pad(Math.floor(minutes / 60))}:${stamp},${fraction}` : `${stamp}.${fraction}`;
+}
+
+function exportLyrics(format) {
+  const track = currentTrack();
+  if (!track || track.preview || !state.lyrics.length) return showToast("暂无可导出的歌词");
+  const contents = state.lyrics.map((line, index) => {
+    const stamp = lyricStamp(line.time, format);
+    if (format === "lrc") {
+      const text = line.words?.length
+        ? line.words.map(word => `<${lyricStamp(word.time, format)}>${word.text}`).join("") : line.text;
+      return `[${stamp}]${text}` + (line.trans ? `\n[${stamp}]${line.trans}` : "");
+    }
+    const next = state.lyrics[index + 1]?.time ?? track.duration;
+    const end = line.end > line.time ? line.end : next > line.time ? next : line.time + 3;
+    return `${index + 1}\n${stamp} --> ${lyricStamp(end, format)}\n${line.text}` + (line.trans ? `\n${line.trans}` : "");
+  }).join(format === "srt" ? "\n\n" : "\n");
+  downloadText(`${track.title}.${format}`, contents + "\n");
+}
+
+$("lyricLrcBtn")?.addEventListener("click", () => exportLyrics("lrc"));
+$("lyricSrtBtn")?.addEventListener("click", () => exportLyrics("srt"));
 $("lyricPasteSaveBtn").onclick = async () => {
   const rawText = $("lyricPasteInput").value.trim();
   if (!rawText || !state.currentTrackId) return showToast("请先粘贴歌词内容");
@@ -3529,7 +3792,7 @@ window.addEventListener("paste", (e) => {
   });
 })();
 
-loadLibrary().then(() => startVisualizerLoop()).catch((err) => {
+loadLibrary().then(restoreQueue).catch((err) => {
   $("heroTitle").textContent = "无法读取曲库";
   $("heroSub").textContent = err.message;
   window.alert(err.message);
