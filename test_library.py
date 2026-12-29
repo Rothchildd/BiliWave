@@ -29,6 +29,49 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200, await response.text())
             return await response.json()
 
+    async def test_wbi_spaces_and_media_compatibility(self):
+        server = self.s
+        signed = server.sign_wbi_params({"keyword": "Hi-Res 无损 + live"}, "test")
+        self.assertIn("keyword=Hi-Res%20%E6%97%A0%E6%8D%9F%20%2B%20live", signed)
+        self.assertEqual(server.image_url("//i0.hdslb.com/p.jpg"), "https://i0.hdslb.com/p.jpg")
+        server.get_wbi_mixin_key = AsyncMock(return_value="test")
+        http = MagicMock()
+        data = {"dash": {"audio": [{"id": 30280, "baseUrl": "aac", "codecs": "mp4a.40.2"}],
+                         "dolby": {"audio": [{"id": 30250, "baseUrl": "dolby"}]}}}
+        http.get.return_value.__aenter__.return_value.json = AsyncMock(return_value={"code": 0, "data": data})
+        server.get_http = AsyncMock(return_value=http)
+        self.assertEqual((await server.resolve_bilibili_audio_url("BVexample", 1))["url"], "dolby")
+        self.assertEqual((await server.resolve_bilibili_audio_url("BVexample", 1, aac_only=True))["url"], "aac")
+        self.assertEqual((await server.resolve_bilibili_audio_url("BVexample", 1))["url"], "dolby")
+
+    async def test_limited_playback_and_partial_download_not_cached(self):
+        server = self.s
+        for data in ({"is_preview": 1}, {"is_upower_preview": True}, {"vhead": {"is_preview": "1"}},
+                     {"timelength": 200000, "dash": {"duration": 30}}):
+            self.assertTrue(server.limited_playback(data))
+        self.assertFalse(server.limited_playback({"is_preview": "0", "vhead": {"is_preview": False}}))
+        self.assertTrue(server.is_limited_track({"duration": 200}, {"seconds": 30}))
+
+        async def media(request):
+            return web.Response(status=206, body=b"x" * 8192, headers={"Content-Range": "bytes 0-8191/16384"})
+
+        app = web.Application()
+        app.router.add_get("/", media)
+        async with TestServer(app) as cdn:
+            url = str(cdn.make_url("/"))
+            server.resolve_bilibili_audio_url = AsyncMock(return_value=dict(
+                url=url, limited=True, quality="Dolby", ext=".m4a"))
+            with patch.object(server, "background_cache_audio", new_callable=AsyncMock) as download:
+                async with self.client.get("/api/stream/root") as response:
+                    self.assertEqual(response.status, 206)
+                    await response.read()
+                download.assert_not_called()
+            self.assertNotIn("quality", server.store.get_track("root"))
+            result = await self.request("PATCH", "tracks/root", json={"duration": 30})
+            self.assertEqual(result["track"]["duration"], 3600)
+            await server.background_cache_audio(server.store.get_track("root"), url)
+            self.assertFalse(list(server.CACHE_AUDIO_DIR.iterdir()))
+
     async def test_search_pagination_combines_sources_and_reports_failures(self):
         server = self.s
         server.store.data["settings"]["priorityUps"] = [{"mid": 1}]

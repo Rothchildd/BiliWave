@@ -373,6 +373,46 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         await page.evaluate("audio.pause(); playbackFailed('test')")
         await page.wait_for_function("state.currentTrackId === 'C' && !audio.paused")
 
+    async def test_limited_duration_and_decode_fallback(self):
+        page = self.page
+        self.s.store.get_track("A").update(duration=180, quality="Dolby")
+        await page.reload()
+        await self.start_track(0)
+        await page.evaluate("audio.currentTime = 8")
+        await page.wait_for_function("!audio.seeking")
+        await page.evaluate("""() => {
+          Object.defineProperty(audio, 'error', { configurable:true, value:{code:MediaError.MEDIA_ERR_DECODE} });
+          audio.dispatchEvent(new Event('error'));
+          delete audio.error;
+        }""")
+        await page.wait_for_function("audio.src.includes('aac=1') && audio.currentTime >= 8 && !audio.paused")
+        self.assertEqual(self.s.store.get_track("A")["duration"], 180)
+        await page.click("#nextBtn")
+        await page.wait_for_function("state.currentTrackId === 'B' && !audio.paused")
+        self.assertNotIn("aac=1", await page.evaluate("audio.src"))
+
+    async def test_cover_fallback_and_stale_retry(self):
+        page = self.page
+        requests = []
+
+        async def reject(route):
+            requests.append(route.request.url)
+            await route.fulfill(status=502)
+
+        await page.route("**/api/cover/**", reject)
+        await page.evaluate("$('dockCoverImg').src = '/api/cover/A'")
+        await page.wait_for_function("$('dockCoverImg').src.endsWith('/icon.png')")
+        self.assertEqual(len(requests), 2)
+        await page.evaluate("""() => {
+          const img = $('dockCoverImg');
+          img.addEventListener('error', () => { img.src = '/icon.png?new'; }, { once:true });
+          img.src = '/api/cover/B';
+        }""")
+        await page.wait_for_function("$('dockCoverImg').src.endsWith('?new')")
+        await page.wait_for_timeout(750)
+        self.assertEqual(len(requests), 3)
+        self.assertTrue(await page.evaluate("$('dockCoverImg').src.endsWith('?new')"))
+
     async def test_recovery_position_and_switch(self):
         page = self.page
         await self.start_track(0)

@@ -369,15 +369,16 @@ function updateQnButtonUI() {
 
 async function fetchCurrentTrackQualities(tid) {
   if (!tid || tid.startsWith("preview_")) return;
+  const fallback = aacFallback;
   try {
-    const res = await api(`/api/tracks/${tid}/qualities`);
-    if (state.currentTrackId !== tid) return;
+    const res = await api(`/api/tracks/${tid}/qualities${fallback ? "?aac=1" : ""}`);
+    if (state.currentTrackId !== tid || fallback !== aacFallback) return;
     state.currentQualities = res.qualities || [];
     state.currentActiveQn = res.activeQn || 112;
     state.currentHasFlac = !!res.hasFlac;
     if (res.audioQuality) {
       const tr = state.tracks.find((t) => t.id === tid);
-      if (tr) tr.quality = res.audioQuality;
+      if (tr) tr.quality = (res.limited ? "试看 · " : "") + res.audioQuality;
       renderDock();
     }
     updateQnButtonUI();
@@ -449,6 +450,7 @@ let recoveryAttempts = 0;
 let lastPosition = 0;
 let lastProgressAt = 0;
 let recoveryTimer = null;
+let aacFallback = false;
 
 function cancelRecovery() {
   clearTimeout(recoveryTimer);
@@ -456,6 +458,7 @@ function cancelRecovery() {
 }
 
 function hotReloadCurrentStream(recovering = false) {
+  if (!recovering) aacFallback = false;
   cancelRecovery();
   const tid = state.currentTrackId;
   if (!tid) return;
@@ -969,7 +972,8 @@ function renderSheet() {
       $("npCover").dataset.tid = track.id;
       $("npCover").src = track.coverProxy;
     } else if (!track.coverProxy) {
-      $("npCover").src = "";
+      $("npCover").removeAttribute("src");
+      delete $("npCover").dataset.tid;
     }
   }
 
@@ -1553,7 +1557,7 @@ function removeFromQueue(tid) {
 function streamUrl(tid) {
   const qn = Number(state.settings.preferredQn || 0);
   const hr = state.settings.enableHiRes !== false ? 1 : 0;
-  return `/api/stream/${tid}?qn=${qn}&hires=${hr}${navigator.onLine === false ? "&offline=1" : ""}`;
+  return `/api/stream/${tid}?qn=${qn}&hires=${hr}${aacFallback ? "&aac=1" : ""}${navigator.onLine === false ? "&offline=1" : ""}`;
 }
 
 let consecutiveFailures = 0;
@@ -1568,6 +1572,7 @@ async function playQueueIndex(idx, skipping = false) {
   state.currentIndex = idx;
   const track = state.queue[idx];
   state.currentTrackId = track.id;
+  aacFallback = false;
   cancelRecovery();
   recoveryAttempts = lastPosition = 0;
   resumePosition = bookmarkFor(track);
@@ -1766,6 +1771,14 @@ audio.addEventListener("error", () => {
   // may then report SRC_NOT_SUPPORTED when the proxy returns HTTP 502.
   const networkError = audio.error.code === MediaError.MEDIA_ERR_NETWORK;
   const failedReload = recoveryAttempts > 0 && audio.error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
+  const codecError = [MediaError.MEDIA_ERR_DECODE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED].includes(audio.error.code);
+  if (codecError && !failedReload && !aacFallback && currentTrack()?.source === "bilibili" && navigator.onLine) {
+    aacFallback = true;
+    hotReloadCurrentStream(true);
+    fetchCurrentTrackQualities(state.currentTrackId);
+    showToast("音轨无法播放，正在尝试 AAC 兼容音轨");
+    return;
+  }
   if ((networkError && state.isPlaying) || failedReload) {
     if (recoveryAttempts >= 2) return recoverPlayback();
     resumePosition = resumePosition || audio.currentTime;
@@ -1783,7 +1796,8 @@ audio.addEventListener("loadedmetadata", () => {
   const track = currentTrack();
   const { duration } = playbackWindow();
   $("durTimeText").textContent = fmtTime(duration);
-  if (track && !track.preview && duration > 0 && Number.isFinite(duration) && (!track.duration || Math.abs(track.duration - duration) > 2)) {
+  const preserveDuration = track?.source === "bilibili" && (duration < track.duration || track.quality?.startsWith("试看"));
+  if (track && !track.preview && !preserveDuration && duration > 0 && Number.isFinite(duration) && (!track.duration || Math.abs(track.duration - duration) > 2)) {
     track.duration = Math.round(duration);
     api(`/api/tracks/${track.id}`, {
       method: "PATCH",
@@ -1823,6 +1837,22 @@ audio.addEventListener("timeupdate", () => {
   }
 });
 audio.addEventListener("ended", finishTrack);
+
+document.addEventListener("error", event => {
+  const img = event.target;
+  if (!(img instanceof HTMLImageElement) || !img.getAttribute("src")) return;
+  const url = new URL(img.src);
+  if (url.origin !== location.origin || !/^\/api\/(cover\/|img_proxy$)/.test(url.pathname)) return;
+  if (url.searchParams.has("retry")) {
+    img.src = "/icon.png";
+    return;
+  }
+  const original = img.src;
+  url.searchParams.set("retry", "1");
+  setTimeout(() => {
+    if (img.isConnected && img.src === original) img.src = url.href;
+  }, 600);
+}, true);
 
 $("dockCoverImg").addEventListener("load", () => updateAmbientFromImage($("dockCoverImg")));
 $("npCover").addEventListener("load", () => updateAmbientFromImage($("npCover")));

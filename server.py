@@ -32,7 +32,7 @@ import qrcode
 import qrcode.image.svg
 
 APP_NAME = "BiliWave"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.2.1"
 HOST = os.environ.get("BILIWAVE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BILIWAVE_PORT", "18790"))
 
@@ -193,6 +193,7 @@ STREAM_URL_TTL = 2400
 STREAM_URL_LIMIT = 256
 import_slots = asyncio.Semaphore(3)
 caching_tasks: Dict[str, asyncio.Task] = {}
+limited_streams = set()
 cache_generation = 0
 AUDIO_EXTENSIONS = (".hires.m4a", ".m4a", ".mp3", ".flac", ".wav", ".ogg", ".webm", ".aac")
 
@@ -319,7 +320,7 @@ def sign_wbi_params(params: Dict[str, Any], mixin_key: str) -> str:
         clean[k] = s
     clean["wts"] = str(int(time.time()))
     sorted_items = sorted(clean.items())
-    qs = urllib.parse.urlencode(sorted_items)
+    qs = urllib.parse.urlencode(sorted_items, quote_via=urllib.parse.quote)
     w_rid = hashlib.md5((qs + mixin_key).encode("utf-8")).hexdigest()
     return f"{qs}&w_rid={w_rid}"
 
@@ -477,10 +478,27 @@ def media_candidates(stream):
     return list(dict.fromkeys(url for url in [primary, *backups] if url))
 
 
-async def resolve_bilibili_audio_url(bvid: str, cid: int, target_qn: int = 0, enable_hires: bool = True) -> Dict[str, Any]:
+def limited_playback(data):
+    def enabled(value):
+        return str(value).strip().lower() in {"1", "true", "yes"}
+
+    head = data.get("vhead")
+    if isinstance(head, dict):
+        head = head.get("is_preview", bool(head))
+    if any(enabled(value) for value in (data.get("is_preview"), data.get("is_upower_preview"), head)):
+        return True
+    full = float(data.get("timelength") or 0) / 1000
+    actual = float((data.get("dash") or {}).get("duration") or 0)
+    return 0 < actual < full * 0.85 and full - actual > 15
+
+
+async def resolve_bilibili_audio_url(bvid: str, cid: int, target_qn: int = 0, enable_hires: bool = True,
+                                     aac_only: bool = False) -> Dict[str, Any]:
     sessdata = (store.data.get("settings") or {}).get("sessdata", "").strip()
     req_qn = target_qn if target_qn > 0 else 127
     cache_key = f"{bvid}_{cid}_{req_qn}_{int(enable_hires)}_{hashlib.md5(sessdata.encode()).hexdigest()[:6]}"
+    if aac_only:
+        cache_key += "_aac"
     cached = stream_url_cache.get(cache_key)
     if cached and (time.time() - cached["ts"] < STREAM_URL_TTL):
         return cached
@@ -515,6 +533,9 @@ async def resolve_bilibili_audio_url(bvid: str, cid: int, target_qn: int = 0, en
         if dolby_audios:
             audios = list(dolby_audios) + audios
 
+    if aac_only:
+        audios = [item for item in audios if item.get("id") not in (30250, 30251)
+                  and (not item.get("codecs") or item["codecs"].lower().startswith("mp4a"))]
     if not audios:
         raise ValueError("该视频未返回 DASH 音频流")
 
@@ -572,6 +593,8 @@ async def resolve_bilibili_audio_url(bvid: str, cid: int, target_qn: int = 0, en
         "url": urls[0],
         "urls": urls,
         "quality": quality_label,
+        "limited": limited_playback(data_obj),
+        "seconds": float(dash.get("duration") or 0),
         "bitrate": kbps,
         "ext": ext,
         "mime": mime,
@@ -697,9 +720,15 @@ async def background_cache_audio(track: Dict[str, Any], audio_url: str, ext: str
         async with sess.get(audio_url, headers=headers, timeout=MEDIA_TIMEOUT) as resp:
             if resp.status not in (200, 206):
                 return
+            if resp.status == 206:
+                span = re.fullmatch(r"bytes 0-(\d+)/(\d+)", resp.headers.get("Content-Range", ""))
+                if not span or int(span[1]) + 1 != int(span[2]):
+                    return
             with part.open("wb") as f:
                 async for chunk in resp.content.iter_chunked(65536):
                     f.write(chunk)
+                if resp.status == 206 and f.tell() != int(span[2]):
+                    return
         if part.exists() and part.stat().st_size > 4096:
             part.replace(target)
             enforce_cache_limit()
@@ -1356,12 +1385,18 @@ async def handle_search_music(request: web.Request) -> web.Response:
         return web.json_response({"error": f"搜索 B 站音乐失败：{exc}"}, status=502)
 
 
+def image_url(url):
+    url = url.strip()
+    if url.startswith("//"):
+        return "https:" + url
+    return "https://" + url[7:] if url.startswith("http://") else url
+
+
 async def handle_img_proxy(request: web.Request) -> web.Response:
     url = (request.query.get("url") or "").strip()
     if not url:
         return web.Response(status=400)
-    if url.startswith("http://"):
-        url = "https://" + url[7:]
+    url = image_url(url)
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or not (host.endswith(".hdslb.com") or host == "hdslb.com"):
@@ -1603,6 +1638,8 @@ async def handle_patch_track(request: web.Request) -> web.Response:
     body = await request.json()
     previous = track.copy()
     for field in ("title", "artist", "favorite", "trimStart", "trimEnd", "duration", "playCount", "lyricOffset"):
+        if field == "duration" and tid in limited_streams:
+            continue
         if field in body:
             track[field] = body[field]
     try:
@@ -2598,9 +2635,7 @@ async def handle_cover(request: web.Request) -> web.StreamResponse:
     if not track.get("cover"):
         return web.Response(status=404)
 
-    cover_url = track["cover"]
-    if cover_url.startswith("http://"):
-        cover_url = "https://" + cover_url[7:]
+    cover_url = image_url(track["cover"])
 
     try:
         sess = await get_http()
@@ -2647,13 +2682,15 @@ async def handle_track_qualities(request: web.Request) -> web.Response:
                 store.save()
         pref_qn = int((store.data.get("settings") or {}).get("preferredQn", 0) or 0)
         en_hires = bool((store.data.get("settings") or {}).get("enableHiRes", True))
-        info = await resolve_bilibili_audio_url(track["bvid"], int(track["cid"]), target_qn=pref_qn, enable_hires=en_hires)
+        info = await resolve_bilibili_audio_url(track["bvid"], int(track["cid"]), target_qn=pref_qn, enable_hires=en_hires,
+                                               aac_only=request.query.get("aac") == "1")
         return web.json_response({
             "qualities": info.get("qualities", []),
             "activeQn": info.get("activeQn", 80),
             "preferredQn": pref_qn,
             "enableHiRes": en_hires,
             "audioQuality": info.get("quality", ""),
+            "limited": is_limited_track(track, info),
             "hasFlac": info.get("hasFlac", False),
         })
     except Exception as exc:
@@ -2802,6 +2839,12 @@ def cached_response(path: Path) -> web.FileResponse:
     return resp
 
 
+def is_limited_track(track, info):
+    actual = info.get("seconds", 0)
+    full = float(track.get("duration") or 0)
+    return info.get("limited", False) or (not track.get("isChapter") and 0 < actual < full * 0.85 and full - actual > 15)
+
+
 async def handle_stream(request: web.Request) -> web.StreamResponse:
     tid = request.match_info["id"]
     track = stream_track(tid)
@@ -2822,8 +2865,11 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
 
     # 2. Use a compatible cache immediately. Keep other tiers for offline fallback.
     generation = cache_generation
-    use_cache = (target_qn == 0 or target_qn >= 112) and en_hires
+    aac_only = track.get("source") == "bilibili" and request.query.get("aac") == "1"
+    use_cache = (target_qn == 0 or target_qn >= 112) and en_hires and not aac_only
     cached_audio = get_cached_audio_path(tid, track.get("cacheKey"), prefer_hires=use_cache)
+    if aac_only:
+        cached_audio = None
     user_vip = ((store.data.get("settings") or {}).get("user") or {}).get("vipStatus") == 1
     if cached_audio:
         hires_file = cached_audio.name.endswith(".hires.m4a")
@@ -2835,6 +2881,10 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
     def start_cache(audio_url, info):
         if track.get("preview") or store.get_track(tid) is not track:
             return
+        if is_limited_track(track, info):
+            limited_streams.add(tid)
+            return
+        limited_streams.discard(tid)
         if info.get("quality") and track.get("quality") != info["quality"]:
             track["quality"] = info["quality"]
             store.save()
@@ -2847,7 +2897,7 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
         if track.get("source") == "bilibili":
             await ensure_stream_cid(track)
             return await proxy_bili(request, lambda: resolve_bilibili_audio_url(
-                track["bvid"], int(track["cid"]), target_qn=target_qn, enable_hires=en_hires),
+                track["bvid"], int(track["cid"]), target_qn=target_qn, enable_hires=en_hires, aac_only=aac_only),
                 cached=cached_audio if use_cache else None, on_ready=start_cache)
         info = await resolve_via_ytdlp(track["sourceUrl"])
         audio_url = info["items"][0]["directUrl"]
