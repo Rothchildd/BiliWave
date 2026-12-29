@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import aiohttp
 from aiohttp import web
@@ -976,7 +976,16 @@ def is_pure_music_item(title: str, duration: int, allow_long: bool = False) -> b
     return True
 
 
-async def wbi_search_music(keyword: str, page: int = 1, order: str = "totalrank", page_size: int = 24) -> List[Dict[str, Any]]:
+class SearchPage(NamedTuple):
+    items: List[Dict[str, Any]]
+    has_more: bool
+
+
+class SearchVerificationRequired(RuntimeError):
+    pass
+
+
+async def wbi_search_music(keyword: str, page: int = 1, order: str = "totalrank", page_size: int = 24) -> SearchPage:
     mixin_key = await get_wbi_mixin_key()
     qs = sign_wbi_params(
         {
@@ -996,7 +1005,22 @@ async def wbi_search_music(keyword: str, page: int = 1, order: str = "totalrank"
     ) as resp:
         payload = await resp.json()
 
-    raw_list = ((payload.get("data") or {}).get("result") or [])
+    if payload.get("code") or not isinstance(payload.get("data"), dict):
+        raise RuntimeError(payload.get("message") or "全站搜索暂时不可用")
+    data = payload["data"]
+    # A verification challenge can arrive with HTTP 200 and code 0.
+    if data.get("v_voucher"):
+        raise SearchVerificationRequired("B 站要求验证，请在 B 站完成验证后重试")
+    if not any(key in data for key in ("result", "numPages", "numResults")):
+        raise RuntimeError("全站搜索未返回结果数据")
+    raw_list = data.get("result") or []
+    size = int(data.get("pagesize") or data.get("pageSize") or page_size)
+    if data.get("numPages") is not None:
+        has_more = page < int(data["numPages"])
+    elif data.get("numResults") is not None:
+        has_more = page * size < int(data["numResults"])
+    else:
+        has_more = len(raw_list) >= size
     items: List[Dict[str, Any]] = []
     for v in raw_list:
         bvid = v.get("bvid")
@@ -1021,7 +1045,7 @@ async def wbi_search_music(keyword: str, page: int = 1, order: str = "totalrank"
             "views": int(v.get("play") or 0),
             "sourceUrl": f"https://www.bilibili.com/video/{bvid}",
         })
-    return items
+    return SearchPage(items, has_more)
 
 
 async def wbi_space_videos(
@@ -1031,7 +1055,7 @@ async def wbi_space_videos(
     order: str = "pubdate",
     page_size: int = 12,
     is_priority: bool = True,
-) -> List[Dict[str, Any]]:
+) -> SearchPage:
     mixin_key = await get_wbi_mixin_key()
     params: Dict[str, Any] = {
         "mid": mid,
@@ -1049,7 +1073,13 @@ async def wbi_space_videos(
     ) as resp:
         payload = await resp.json()
 
-    vlist = (((payload.get("data") or {}).get("list") or {}).get("vlist") or [])
+    if payload.get("code") or not isinstance(payload.get("data"), dict):
+        raise RuntimeError(payload.get("message") or "UP 主搜索暂时不可用")
+    data = payload["data"]
+    vlist = (data.get("list") or {}).get("vlist") or []
+    info = data.get("page") or {}
+    size = int(info.get("ps") or page_size)
+    has_more = page * size < int(info["count"]) if info.get("count") is not None else len(vlist) >= size
     items: List[Dict[str, Any]] = []
     for v in vlist:
         bvid = v.get("bvid")
@@ -1074,7 +1104,7 @@ async def wbi_space_videos(
             "isPriority": is_priority,
             "sourceUrl": f"https://www.bilibili.com/video/{bvid}",
         })
-    return items
+    return SearchPage(items, has_more)
 
 
 async def handle_ups_add(request: web.Request) -> web.Response:
@@ -1139,8 +1169,8 @@ async def handle_recommend(request: web.Request) -> web.Response:
             # Round-robin interleave tracks from each priority UP so they blend cleanly
             clean_batches: List[List[Dict[str, Any]]] = []
             for b in batches:
-                if isinstance(b, list):
-                    clean_batches.append([it for it in b if it["duration"] == 0 or it["duration"] >= 50])
+                if isinstance(b, SearchPage):
+                    clean_batches.append([it for it in b.items if it["duration"] == 0 or it["duration"] >= 50])
             max_len = max((len(b) for b in clean_batches), default=0)
             for i in range(max_len):
                 for b in clean_batches:
@@ -1152,7 +1182,7 @@ async def handle_recommend(request: web.Request) -> web.Response:
         elif mode == "hires":
             keywords = ["Hi-Res 无损 音乐", "Hi-Res 音质 单曲", "无损音乐 动态歌词", "杜比 无损 流行歌"]
             kw = keywords[(page - 1) % len(keywords)]
-            raw = await wbi_search_music(kw, page=((page - 1) // len(keywords)) + 1, order="click", page_size=24)
+            raw, _ = await wbi_search_music(kw, page=((page - 1) // len(keywords)) + 1, order="click", page_size=24)
             for it in raw:
                 if it["bvid"] not in seen_bv and is_pure_music_item(it["title"], it["duration"], allow_long=False):
                     seen_bv.add(it["bvid"])
@@ -1160,7 +1190,7 @@ async def handle_recommend(request: web.Request) -> web.Response:
         elif mode == "vocal":
             keywords = ["神仙翻唱 完整版", "VOCALOID 原创曲", "日语翻唱 治愈", "古风翻唱 温柔"]
             kw = keywords[(page - 1) % len(keywords)]
-            raw = await wbi_search_music(kw, page=((page - 1) // len(keywords)) + 1, order="totalrank", page_size=24)
+            raw, _ = await wbi_search_music(kw, page=((page - 1) // len(keywords)) + 1, order="totalrank", page_size=24)
             for it in raw:
                 if it["bvid"] not in seen_bv and is_pure_music_item(it["title"], it["duration"], allow_long=False):
                     seen_bv.add(it["bvid"])
@@ -1168,7 +1198,7 @@ async def handle_recommend(request: web.Request) -> web.Response:
         elif mode == "mix":
             keywords = ["循环歌单 网易云热歌", "深夜歌单 循环", "华语流行 无损 合集"]
             kw = keywords[(page - 1) % len(keywords)]
-            raw = await wbi_search_music(kw, page=((page - 1) // len(keywords)) + 1, order="click", page_size=20)
+            raw, _ = await wbi_search_music(kw, page=((page - 1) // len(keywords)) + 1, order="click", page_size=20)
             for it in raw:
                 if it["bvid"] not in seen_bv and it["duration"] >= 300:
                     seen_bv.add(it["bvid"])
@@ -1212,7 +1242,7 @@ async def handle_recommend(request: web.Request) -> web.Response:
                     break
             # Fallback backfill with curated cover/music search if c/music stream is too noisy
             if len(items) < 8:
-                raw = await wbi_search_music("好听的单曲 翻唱 完整版", page=page, order="totalrank", page_size=24)
+                raw, _ = await wbi_search_music("好听的单曲 翻唱 完整版", page=page, order="totalrank", page_size=24)
                 for it in raw:
                     if it["bvid"] not in seen_bv and is_pure_music_item(it["title"], it["duration"], allow_long=False):
                         seen_bv.add(it["bvid"])
@@ -1247,7 +1277,10 @@ def _matches_search_query(q: str, item: Dict[str, Any]) -> bool:
 
 async def handle_search_music(request: web.Request) -> web.Response:
     q = (request.query.get("q") or "").strip()
-    page = max(1, int(request.query.get("page", "1") or 1))
+    try:
+        page = max(1, int(request.query.get("page", "1") or 1))
+    except ValueError:
+        return web.json_response({"error": "搜索页码无效"}, status=400)
     order = (request.query.get("order") or "totalrank").strip()
     if order not in ("totalrank", "click", "dm", "stow", "pubdate"):
         order = "totalrank"
@@ -1264,12 +1297,25 @@ async def handle_search_music(request: web.Request) -> web.Response:
         tasks.append(wbi_search_music(q, page=page, order=order, page_size=24))
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        up_batches = [
-            [it for it in r if _matches_search_query(q, it)]
-            for r in results[:-1]
-            if isinstance(r, list)
-        ]
-        global_res = results[-1] if isinstance(results[-1], list) else []
+        up_batches = []
+        has_more = False
+        for result in results[:-1]:
+            if isinstance(result, SearchPage):
+                batch = [it for it in result.items if _matches_search_query(q, it)]
+                if batch:
+                    up_batches.append(batch)
+                    has_more |= result.has_more
+        global_page = results[-1]
+        partial = not isinstance(global_page, SearchPage)
+        warning = ""
+        if partial:
+            warning = (str(global_page) if isinstance(global_page, SearchVerificationRequired)
+                       else "B 站搜索暂时不可用，请稍后重试")
+        if partial and not up_batches:
+            return web.json_response({"error": warning}, status=502)
+        global_res = [] if partial else global_page.items
+        if not partial:
+            has_more |= global_page.has_more
 
         merged: List[Dict[str, Any]] = []
         seen_bv = set()
@@ -1304,7 +1350,8 @@ async def handle_search_music(request: web.Request) -> web.Response:
             if order == "click":
                 merged.sort(key=lambda x: int(x.get("views") or 0), reverse=True)
 
-        return web.json_response({"query": q, "page": page, "order": order, "items": merged})
+        return web.json_response({"query": q, "page": page, "order": order, "items": merged,
+                                  "hasMore": has_more, "warning": warning})
     except Exception as exc:
         return web.json_response({"error": f"搜索 B 站音乐失败：{exc}"}, status=502)
 
@@ -2713,21 +2760,35 @@ async def proxy_bili(request, resolve, *, cached=None, video=False, on_ready=Non
     raise aiohttp.ClientError("播放地址刷新后仍不可用")
 
 
+def stream_track(tid: str) -> Optional[Dict[str, Any]]:
+    preview = re.fullmatch(r"preview_(BV[a-zA-Z0-9]{10})_(\d{1,20})", tid)
+    if preview:
+        return dict(id=tid, source="bilibili", bvid=preview[1], cid=int(preview[2]), preview=True)
+    return store.get_track(tid)
+
+
+async def ensure_stream_cid(track: Dict[str, Any]) -> None:
+    if track.get("cid"):
+        return
+    view = await resolve_bilibili_view(bvid=track["bvid"])
+    if not view["items"]:
+        raise ValueError("没有可播放的分 P")
+    track["cid"] = view["items"][0]["cid"]
+    if not track.get("preview"):
+        store.save()
+
+
 async def handle_video_stream(request: web.Request) -> web.StreamResponse:
     """Range-proxied muted DASH video stream for inline MV playback (never cached to disk)."""
     tid = request.match_info["id"]
-    track = store.get_track(tid)
+    track = stream_track(tid)
     if not track or track.get("source") != "bilibili" or not track.get("bvid"):
         return web.Response(status=404, text="MV not available for this track")
 
     req_qn_param = request.query.get("qn")
     target_qn = int(req_qn_param) if req_qn_param is not None else int((store.data.get("settings") or {}).get("preferredQn", 0) or 0)
     try:
-        if not track.get("cid"):
-            view_res = await resolve_bilibili_view(bvid=track["bvid"])
-            if view_res["items"]:
-                track["cid"] = view_res["items"][0]["cid"]
-                store.save()
+        await ensure_stream_cid(track)
         return await proxy_bili(request, lambda: resolve_bilibili_video_url(
             track["bvid"], int(track["cid"]), target_qn=target_qn), video=True)
     except Exception as exc:
@@ -2743,10 +2804,7 @@ def cached_response(path: Path) -> web.FileResponse:
 
 async def handle_stream(request: web.Request) -> web.StreamResponse:
     tid = request.match_info["id"]
-    preview = re.fullmatch(r"preview_(BV[a-zA-Z0-9]{10})_(\d{1,20})", tid)
-    track = store.get_track(tid)
-    if preview:
-        track = dict(id=tid, source="bilibili", bvid=preview[1], cid=int(preview[2]))
+    track = stream_track(tid)
     if not track:
         return web.Response(status=404, text="Track not found")
 
@@ -2775,7 +2833,7 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
 
     # 3. Live proxy stream with Range support + silent background cache
     def start_cache(audio_url, info):
-        if preview or store.get_track(tid) is not track:
+        if track.get("preview") or store.get_track(tid) is not track:
             return
         if info.get("quality") and track.get("quality") != info["quality"]:
             track["quality"] = info["quality"]
@@ -2787,12 +2845,7 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
 
     try:
         if track.get("source") == "bilibili":
-            if not track.get("cid"):
-                view_res = await resolve_bilibili_view(bvid=track["bvid"])
-                if view_res["items"]:
-                    track["cid"] = view_res["items"][0]["cid"]
-                    if not preview:
-                        store.save()
+            await ensure_stream_cid(track)
             return await proxy_bili(request, lambda: resolve_bilibili_audio_url(
                 track["bvid"], int(track["cid"]), target_qn=target_qn, enable_hires=en_hires),
                 cached=cached_audio if use_cache else None, on_ready=start_cache)

@@ -3,6 +3,7 @@ import asyncio
 import unittest
 import wave
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -263,6 +264,58 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await page.locator(".track-row").count(), 3)
         self.assertTrue(await page.evaluate("audio.paused"))
 
+    async def test_search_hover_and_direct_mv(self):
+        page = self.page
+        await self.start_track(0)
+        await page.evaluate("""() => {
+          state.view = 'bili_search';
+          state.searchRemoteItems = [{bvid:'BV1234567890',cid:0,title:'MV',artist:'Test',source:'bilibili'}];
+          renderStage();
+        }""")
+        await page.hover(".rec-card")
+        await page.wait_for_selector(".rec-preview.visible")
+        await page.evaluate("renderAll()")
+        self.assertTrue(await page.evaluate("""() => {
+          const video = document.querySelector('.rec-preview');
+          return video.muted && !video.paused && video.src.endsWith('preview_BV1234567890_0?qn=16')
+            && !audio.paused && currentTrack().id === 'A' && state.queue.length === 3;
+        }"""))
+        await page.hover("#heroTitle")
+        self.assertEqual(await page.locator(".rec-preview").count(), 0)
+        await page.hover(".rec-card")
+        await page.wait_for_selector(".rec-preview.visible")
+        await page.evaluate("document.querySelector('.rec-preview').currentTime = 10")
+        await page.wait_for_selector(".rec-preview", state="detached")
+        await page.click(".rec-mv-btn")
+        await page.wait_for_function("mvVideo.readyState >= 2 && !mvVideo.paused && !audio.paused")
+        self.assertTrue(await page.evaluate("""state.sheetOpen && state.mvMode && currentTrack().preview
+             && mvVideo.muted && mvVideo.src.includes('preview_BV1234567890_0')"""))
+        await page.evaluate("audio.currentTime = 9")
+        await page.wait_for_function("mvVideo.currentTime >= 9 && Math.abs(mvVideo.currentTime - audio.currentTime) < 0.5")
+        await page.click("#closeSheetBtn")
+        await page.wait_for_function("!mvVideo.getAttribute('src') && !audio.paused")
+        await page.click(".rec-mv-btn")
+        await page.wait_for_function("!mvVideo.paused && mvVideo.currentTime >= 9")
+        await page.click("#toggleMvBtn")
+        self.assertTrue(await page.evaluate("!state.mvMode && !audio.paused && audio.currentTime >= 9"))
+        self.assertEqual(len(self.s.store.data["tracks"]), 3)
+
+    async def test_search_video_failure_keeps_audio(self):
+        page = self.page
+        await page.route("**/api/video_stream/**", lambda route: route.fulfill(status=502))
+        await page.evaluate("""() => {
+          state.view = 'bili_search';
+          state.searchRemoteItems = [{bvid:'BV1234567890',cid:7,title:'MV',artist:'Test',source:'bilibili'}];
+          renderStage();
+        }""")
+        async with page.expect_response("**/api/video_stream/**"):
+            await page.hover(".rec-card")
+        await page.wait_for_selector(".rec-preview", state="detached")
+        await page.click(".rec-mv-btn")
+        await page.wait_for_function("state.sheetOpen && !state.mvMode && !audio.paused")
+        self.assertTrue(await page.is_visible("#toggleMvBtn"))
+        self.assertEqual(len(self.s.store.data["tracks"]), 3)
+
     async def test_preview_favorite_preserves_position(self):
         page = self.page
         await page.evaluate("""() => {
@@ -400,6 +453,99 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         await p.wait_for_function("!mvVideo.paused && mvVideo.readyState >= 2")
         await p.click("#closeSheetBtn")
         self.assertTrue(await p.evaluate("mvVideo.paused && !mvVideo.getAttribute('src') && !audio.paused"))
+
+    async def test_global_search_playlists_and_history(self):
+        p = self.page
+        await p.evaluate("""() => {
+          state.playlists[0].name = '通勤';
+          state.tracks[2].album = '夜航';
+          switchView('pl_test');
+        }""")
+        await p.fill("#quickInput", "夜航")
+        self.assertEqual(await p.locator(".tr-title").all_text_contents(), ["C"])
+        await p.press("#quickInput", "Escape")
+        self.assertEqual(await p.locator(".tr-title").all_text_contents(), ["A"])
+        await p.fill("#quickInput", "bvb")
+        await self.start_track(0)
+        self.assertEqual(await p.evaluate("state.queue.map(t => t.id)"), ["B"])
+        await p.fill("#quickInput", "通勤")
+        await p.click("#searchPlaylists button")
+        self.assertEqual(await p.evaluate("state.view"), "pl_test")
+        self.assertEqual(await p.input_value("#quickInput"), "")
+        await p.fill("#quickInput", "歌名")
+        await p.press("#quickInput", "Enter")
+        await p.wait_for_selector(".rec-title")
+        await p.reload()
+        await p.click("#quickInput")
+        queries = p.locator(".history-query span")
+        self.assertEqual(await queries.all_text_contents(), ["歌名", "通勤", "bvb"])
+        await queries.first.click()
+        await p.wait_for_selector(".rec-title")
+        self.assertEqual(await p.inner_text(".rec-title"), "歌名")
+        await p.click("#clearSearch")
+        await p.locator(".history-row .link-btn").first.click()
+        self.assertEqual(await queries.all_text_contents(), ["通勤", "bvb"])
+        await queries.last.click()
+        self.assertEqual(await p.locator(".tr-title").all_text_contents(), ["B"])
+        await p.click("#clearSearch")
+        await p.click("#clearHistory")
+        self.assertIsNone(await p.evaluate("readPreference('searchHistory')"))
+        self.assertFalse(await p.is_visible("#searchHistory"))
+
+    async def test_remote_search_paging_retry_and_sort(self):
+        p = self.page
+        calls = []
+
+        async def search(route):
+            params = parse_qs(urlsplit(route.request.url).query)
+            order, number = params["order"][0], int(params["page"][0])
+            calls.append((order, number))
+            if len(calls) == 2:
+                return await route.fulfill(status=503, json={"error": "offline"})
+            ids = "AB" if number == 1 else "BC"
+            items = [{"bvid": tid, "title": order + tid} for tid in ids]
+            await route.fulfill(json={"items": items, "hasMore": number == 1})
+
+        await p.route("**/api/search?*", search)
+        await p.fill("#quickInput", "测试")
+        await p.click("#searchOnline")
+        await p.click("#searchMore")
+        await p.wait_for_selector("#searchMore:text('重试')")
+        self.assertEqual(await p.locator(".rec-card").count(), 2)
+        await p.click("#searchMore")
+        await p.wait_for_selector("#searchMore", state="hidden")
+        self.assertEqual(await p.locator(".rec-title").all_text_contents(),
+                         ["totalrankA", "totalrankB", "totalrankC"])
+        await p.click('[data-searchorder="click"]')
+        await p.wait_for_selector("#searchMore")
+        self.assertEqual(await p.locator(".rec-title").all_text_contents(), ["clickA", "clickB"])
+        self.assertEqual(calls, [("totalrank", 1), ("totalrank", 2), ("totalrank", 2), ("click", 1)])
+        await p.fill("#quickInput", "BVB")
+        self.assertEqual(await p.locator(".tr-title").all_text_contents(), ["B"])
+        await p.click('[data-view="all"]')
+        self.assertEqual(await p.locator(".tr-title").count(), 3)
+
+    async def test_leave_search_ignores_late_response_and_private_inputs(self):
+        p = self.page
+        await p.evaluate("""() => {
+          for (let i = 0; i < 21; i++) rememberSearch('term' + i, 'local');
+          rememberSearch('TERM2', 'bili');
+          rememberSearch('BV1234567890', 'local');
+          rememberSearch('https://example.com/test', 'local');
+        }""")
+        terms = await p.evaluate("recentSearches().map(entry => entry.q)")
+        self.assertEqual(len(terms), 20)
+        self.assertEqual(terms[0], "TERM2")
+        self.assertNotIn("term2", terms)
+        self.assertNotIn("term0", terms)
+        await p.evaluate("() => { window.pending = searchBilibiliMusic('old'); }")
+        await asyncio.wait_for(self.old_search.wait(), 3)
+        await p.fill("#quickInput", "bvc")
+        self.release_search.set()
+        await p.evaluate("window.pending")
+        self.assertEqual(await p.locator(".tr-title").all_text_contents(), ["C"])
+        self.assertFalse(await p.is_visible("#searchFooter"))
+        self.assertFalse(await p.evaluate("state.searchLoading"))
 
     async def test_old_search_cannot_replace_new_results(self):
         p = self.page

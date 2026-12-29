@@ -24,6 +24,7 @@ const state = {
   view: "all",
   sheetOpen: false,
   search: "",
+  searchOrigin: "all",
   queue: [],
   originalQueue: [],
   currentIndex: -1,
@@ -52,6 +53,9 @@ const state = {
   searchQueryRemote: "",
   searchRemoteOrder: "totalrank",
   searchRemoteItems: [],
+  searchPage: 0,
+  searchHasMore: false,
+  searchError: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -436,7 +440,7 @@ async function selectVideoQualityQn(qn, label) {
   // Hot-swap currently playing audio stream while preserving exact timestamp!
   if (state.currentTrackId) {
     hotReloadCurrentStream();
-    if (state.mvMode && state.sheetOpen) ensureMvVideoSynced(state.tracks.find((t) => t.id === state.currentTrackId));
+    if (state.mvMode && state.sheetOpen) ensureMvVideoSynced(currentTrack());
   }
 }
 
@@ -521,7 +525,7 @@ function writePreference(key, value) {
     if (value === null) localStorage.removeItem(`biliwave:${key}`);
     else localStorage.setItem(`biliwave:${key}`, JSON.stringify(value));
   } catch {
-    showToast("浏览器无法保存播放进度，请检查本地存储设置");
+    showToast("保存失败，请检查浏览器本地存储设置");
   }
 }
 
@@ -628,6 +632,12 @@ function collectionHeader(key, members) {
 }
 
 function getVisibleTracks() {
+  if (state.view === "local_search") {
+    const q = state.search.toLowerCase();
+    return state.tracks.filter(t =>
+      [t.title, t.artist, t.album, t.bvid].some(value => (value || "").toLowerCase().includes(q))
+    );
+  }
   let list = [];
   if (state.view === "all") list = state.tracks;
   else if (state.view === "favorites") list = state.tracks.filter((t) => t.favorite);
@@ -637,16 +647,6 @@ function getVisibleTracks() {
     if (pl) list = getPlaylistTracks(pl);
   }
 
-  const q = state.search.trim().toLowerCase();
-  if (q && !looksLikeVideoInput(q)) {
-    list = list.filter(
-      (t) =>
-        (t.title || "").toLowerCase().includes(q) ||
-        (t.artist || "").toLowerCase().includes(q) ||
-        (t.album || "").toLowerCase().includes(q) ||
-        (t.bvid || "").toLowerCase().includes(q)
-    );
-  }
   if (!groupingEnabled()) return list;
   const seen = new Set();
   return list.flatMap(track => {
@@ -687,9 +687,40 @@ function renderSidebar() {
   });
 }
 
+function renderLocalSearch(count) {
+  const q = state.search.toLowerCase();
+  const matches = state.playlists.filter(pl => pl.name.toLowerCase().includes(q));
+  $("heroKicker").textContent = "LIBRARY SEARCH";
+  $("heroTitle").textContent = `搜曲库：${state.search}`;
+  $("heroSub").textContent = `${count} 首曲目 · ${matches.length} 个歌单`;
+  $("headerControls").style.display = count ? "flex" : "none";
+  $("localSearchHint").textContent = count ? "" : "曲库中没有匹配的歌曲";
+  const node = $("searchPlaylists");
+  node.replaceChildren();
+  for (const pl of matches) {
+    const btn = document.createElement("button");
+    btn.className = "pill-action glass pill-sm";
+    btn.title = pl.name;
+    btn.innerHTML = `<span>${escapeHtml(pl.name)}</span><small>歌单 · ${pl.trackIds.length} 首</small>`;
+    btn.onclick = () => {
+      rememberSearch(state.search, "local");
+      switchView(pl.id);
+    };
+    node.appendChild(btn);
+  }
+}
+
 function renderStage() {
+  if (state.view !== "bili_search") {
+    stopHoverPreview();
+    renderedSearchItems = null;
+  }
   const isRec = state.view === "recommend";
   const isRemoteSearch = state.view === "bili_search";
+  const isLocalSearch = state.view === "local_search";
+  $("localSearch").hidden = !isLocalSearch;
+  $("tracksSectionLabel").textContent = isLocalSearch ? "匹配的歌曲" : "全部曲目";
+  $("searchFooter").hidden = !isRemoteSearch;
   $("headerControls").style.display = (isRec || isRemoteSearch) ? "none" : "flex";
   $("recommendControls").style.display = isRec ? "flex" : "none";
   $("searchSortControls").style.display = isRemoteSearch ? "flex" : "none";
@@ -697,13 +728,9 @@ function renderStage() {
   $("recommendSection").style.display = (isRec || isRemoteSearch) ? "block" : "none";
 
   if (isRemoteSearch) {
-    const orderNames = { totalrank: "综合排序", click: "最多播放", dm: "最多弹幕", stow: "最多收藏" };
-    const orderLabel = orderNames[state.searchRemoteOrder] || "综合排序";
     $("heroKicker").textContent = "BILIBILI MUSIC SEARCH";
     $("heroTitle").textContent = `搜 B 站：${state.searchQueryRemote}`;
-    $("heroSub").textContent = state.searchRemoteOrder === "totalrank"
-      ? `优先检索精选 UP 主曲库并合并全站音乐分区（${orderLabel} · 共 ${state.searchRemoteItems.length} 首）`
-      : `全站音乐分区按「${orderLabel}」精准排序（共 ${state.searchRemoteItems.length} 首）`;
+    renderSearchStatus();
     $("emptyState").style.display = "none";
     $("featuredShelf").style.display = "none";
     $("tracksSection").style.display = "none";
@@ -749,6 +776,7 @@ function renderStage() {
   const totalMins = Math.round(list.reduce((a, t) => a + (t.duration || 0), 0) / 60);
   $("heroSub").textContent = `${list.length} 首曲目${totalMins ? ` · ${totalMins} 分钟` : ""} · 离线缓存 ${fmtBytes(state.cache.cachedBytes)}`;
   $("heroDeletePlaylistBtn").style.display = isPlaylist ? "inline-flex" : "none";
+  if (isLocalSearch) renderLocalSearch(list.length);
 
   const emptyEl = $("emptyState");
   const shelfEl = $("featuredShelf");
@@ -762,7 +790,7 @@ function renderStage() {
   }
 
   emptyEl.style.display = "none";
-  tracksSec.style.display = "block";
+  tracksSec.style.display = list.length ? "block" : "none";
 
   // Show 16:9 Featured Art Cards Shelf for visual warmth & zero cropping
   const featured = list.filter(track => !groupingEnabled() || !trackGroups.has(track.id)).slice(0, 4);
@@ -796,7 +824,7 @@ function renderStage() {
     });
   } else {
     shelfEl.style.display = "none";
-    $("tracksSectionLabel").style.display = "none";
+    $("tracksSectionLabel").style.display = isLocalSearch ? "block" : "none";
   }
 
   // Borderless Track Rows (never wipe DOM while user is inline-renaming a track)
@@ -875,6 +903,7 @@ function renderStage() {
 }
 
 function renderSheet() {
+  if (state.sheetOpen) stopHoverPreview();
   const sheet = $("immersiveSheet");
   const opening = state.sheetOpen && !sheet.classList.contains("open");
   sheet.classList.toggle("open", state.sheetOpen);
@@ -883,13 +912,14 @@ function renderSheet() {
 
   const card = $("artworkCard");
   const track = currentTrack();
-  const canMv = !!(state.sheetOpen && track && !track.preview && track.source === "bilibili" && state.mvMode);
+  const canMv = state.sheetOpen && track?.source === "bilibili" && state.mvMode;
   card.classList.toggle("playing", state.isPlaying);
   card.classList.toggle("vinyl", !!state.settings.vinylMode && !canMv);
   card.classList.toggle("mv-mode", canMv);
   document.querySelector(".sheet-body").classList.toggle("mv-theater", canMv && state.mvTheater);
   $("toggleMvBtn").classList.toggle("active", !!state.mvMode);
-  $("toggleMvBtn").style.display = (!track || (!track.preview && track.source === "bilibili")) ? "inline-flex" : "none";
+  $("toggleMvBtn").textContent = canMv ? "切回封面" : "播放 MV";
+  $("toggleMvBtn").style.display = track?.source === "bilibili" ? "inline-flex" : "none";
   document.querySelector('[data-sheettab="trim"]').style.display = track?.preview ? "none" : "";
 
   if (!canMv) {
@@ -1033,18 +1063,90 @@ function renderAll() {
   renderDock();
 }
 
+let renderedSearchItems = null;
+
 function renderCardsIntoRecommendGrid(items, loadingText) {
   const grid = $("recommendGrid");
-  const loading = state.view === "bili_search" ? state.searchLoading : state.recLoading;
+  const remote = state.view === "bili_search";
+  if (remote && items === renderedSearchItems && items.length) return;
+  stopHoverPreview();
+  renderedSearchItems = remote && items.length ? items : null;
+  const loading = remote ? state.searchLoading : state.recLoading;
+  grid.replaceChildren();
   if (loading && !items.length) {
     grid.innerHTML = `<div style="color:var(--text-2);font-size:13.5px;padding:18px 0;">${escapeHtml(loadingText)}</div>`;
     return;
   }
   if (!items.length) {
-    grid.innerHTML = `<div style="color:var(--text-2);font-size:13.5px;padding:18px 0;">暂未找到合适曲目，点击「换一批」或换个关键词试试</div>`;
+    if (!remote) grid.innerHTML = `<div style="color:var(--text-2);font-size:13.5px;padding:18px 0;">暂未找到合适曲目，点击「换一批」或换个关键词试试</div>`;
     return;
   }
-  grid.innerHTML = "";
+  appendCards(grid, items);
+}
+
+let hoverTimer = null;
+let hoverVideo = null;
+
+function stopHoverPreview() {
+  clearTimeout(hoverTimer);
+  if (!hoverVideo) return;
+  const video = hoverVideo;
+  hoverVideo = null;
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  video.remove();
+}
+
+function previewId(item) {
+  return `preview_${item.bvid}_${item.cid || 0}`;
+}
+
+function bindSearchVideo(card, item) {
+  const thumb = card.querySelector(".rec-thumb-wrap");
+  const button = document.createElement("button");
+  button.className = "rec-mv-btn";
+  button.textContent = "MV";
+  button.title = "直接观看 MV，无需加入曲库";
+  button.onclick = event => {
+    event.stopPropagation();
+    previewItem(item, true);
+  };
+  thumb.appendChild(button);
+  card.onpointerenter = event => {
+    if (event.pointerType !== "mouse" || state.sheetOpen) return;
+    stopHoverPreview();
+    hoverTimer = setTimeout(() => {
+      if (!card.isConnected || !card.matches(":hover") || document.hidden || state.sheetOpen) return;
+      const video = document.createElement("video");
+      hoverVideo = video;
+      video.className = "rec-preview";
+      video.muted = true;
+      video.playsInline = true;
+      video.disablePictureInPicture = true;
+      const finish = () => {
+        if (hoverVideo === video) stopHoverPreview();
+      };
+      video.onplaying = () => video.classList.add("visible");
+      video.onerror = video.onended = finish;
+      video.ontimeupdate = () => {
+        if (video.currentTime >= 10) finish();
+      };
+      thumb.insertBefore(video, thumb.querySelector(".rec-priority-badge, .rec-dur"));
+      video.src = `/api/video_stream/${previewId(item)}?qn=16`;
+      video.play().catch(finish);
+    }, 600);
+  };
+  card.onpointerleave = stopHoverPreview;
+  card.onpointerdown = stopHoverPreview;
+}
+
+window.addEventListener("blur", stopHoverPreview);
+window.addEventListener("pagehide", stopHoverPreview);
+document.addEventListener("visibilitychange", stopHoverPreview);
+$("stageScroll").addEventListener("scroll", stopHoverPreview, {passive: true});
+
+function appendCards(grid, items) {
   items.forEach((item) => {
     const card = document.createElement("div");
     card.className = "rec-card";
@@ -1070,6 +1172,7 @@ function renderCardsIntoRecommendGrid(items, loadingText) {
         </div>
       </div>
     `;
+    if (state.view === "bili_search" && /^BV[a-zA-Z0-9]{10}$/.test(item.bvid)) bindSearchVideo(card, item);
     card.querySelector(".rec-origin-btn").onclick = (e) => {
       e.stopPropagation();
       openInUserBrowser(`https://www.bilibili.com/video/${encodeURIComponent(item.bvid)}`);
@@ -1092,27 +1195,78 @@ function renderCardsIntoRecommendGrid(items, loadingText) {
 }
 
 let searchRequest = 0;
-async function searchBilibiliMusic(q, order = state.searchRemoteOrder || "totalrank") {
-  const request = ++searchRequest;
+function renderSearchStatus() {
+  const count = state.searchRemoteItems.length;
+  const order = document.querySelector(".seg-btn[data-searchorder].active")?.textContent || "综合排序";
+  $("heroSub").textContent = `精选 UP 与全站音乐 · ${order} · 已加载 ${count} 首`;
+  const more = $("searchMore");
+  more.hidden = !state.searchError && !state.searchHasMore;
+  more.disabled = state.searchLoading;
+  more.textContent = state.searchLoading ? "加载中…" : state.searchError ? "重试" : "加载更多";
+  $("searchStatus").textContent = state.searchError || (state.searchLoading || state.searchHasMore
+    ? "" : count ? "已显示全部结果" : "没有找到相关音乐，换个关键词试试");
+}
+
+function enterSearch(view, q) {
+  if (state.view !== "local_search" && state.view !== "bili_search") state.searchOrigin = state.view;
+  state.view = view;
+  state.search = q;
+  $("searchHistory").hidden = true;
+  $("clearSearch").hidden = false;
+  $("stageScroll").scrollTop = 0;
+}
+
+function cancelSearchRequest() {
+  searchRequest++;
+  state.searchLoading = false;
+}
+
+function searchBilibiliMusic(q, order = state.searchRemoteOrder) {
+  enterSearch("bili_search", q);
+  $("quickInput").value = q;
+  rememberSearch(q, "bili");
   state.searchQueryRemote = q;
   state.searchRemoteOrder = order;
   state.searchRemoteItems = [];
-  state.searchLoading = true;
-  state.view = "bili_search";
+  state.searchPage = 0;
+  state.searchHasMore = false;
   state.sheetOpen = false;
   document.querySelectorAll(".seg-btn[data-searchorder]").forEach((b) => {
     b.classList.toggle("active", b.dataset.searchorder === order);
   });
-  renderAll();
+  return fetchSearchPage();
+}
+
+async function fetchSearchPage() {
+  const request = ++searchRequest;
+  const page = state.searchPage + 1;
+  const params = new URLSearchParams({q: state.searchQueryRemote, page, order: state.searchRemoteOrder});
+  state.searchLoading = true;
+  state.searchError = "";
+  if (page === 1) renderAll();
+  else renderSearchStatus();
   try {
-    const data = await api(`/api/search?q=${encodeURIComponent(q)}&page=1&order=${encodeURIComponent(order)}`);
-    if (request === searchRequest) state.searchRemoteItems = data.items || [];
+    const data = await api(`/api/search?${params}`);
+    if (request !== searchRequest) return;
+    if (!Array.isArray(data.items)) throw new Error("搜索结果格式异常");
+    const seen = new Set(state.searchRemoteItems.map(item => item.bvid));
+    const added = data.items.filter(item => {
+      if (item.bvid && seen.has(item.bvid)) return false;
+      seen.add(item.bvid);
+      return true;
+    });
+    state.searchRemoteItems.push(...added);
+    if (data.warning) state.searchError = `本页仅显示精选 UP。${data.warning}`;
+    else state.searchPage = page;
+    state.searchHasMore = data.hasMore ?? (added.length > 0);
+    if (page > 1) appendCards($("recommendGrid"), added);
   } catch (err) {
-    if (request === searchRequest) showToast(err.message);
+    if (request === searchRequest) state.searchError = err.message;
   } finally {
     if (request === searchRequest) {
       state.searchLoading = false;
-      if (state.view === "bili_search") renderStage();
+      if (page === 1) renderStage();
+      else renderSearchStatus();
     }
   }
 }
@@ -1187,15 +1341,25 @@ function currentTrack() {
     (queued?.preview && queued.id === state.currentTrackId ? queued : null);
 }
 
-function previewItem(item) {
+function previewItem(item, watchMv = false) {
   if (!/^BV[a-zA-Z0-9]{10}$/.test(item.bvid)) return showToast("缺少有效的 BV 号");
+  stopHoverPreview();
   const existing = state.tracks.find(track => !track.isChapter && track.bvid === item.bvid &&
     (item.cid ? track.cid === item.cid : (track.page || 1) === 1));
   const track = existing || {
-    ...item, id: `preview_${item.bvid}_${item.cid || 0}`, preview: true, source: "bilibili",
+    ...item, id: previewId(item), preview: true, source: "bilibili",
     coverProxy: item.cover ? `/api/img_proxy?url=${encodeURIComponent(item.cover)}` : "",
   };
   state.sheetTab = "lyrics";
+  if (watchMv) {
+    state.mvMode = state.sheetOpen = true;
+    state.mvTheater = false;
+    if (state.currentTrackId === track.id) {
+      renderSheet();
+      if (audio.paused) togglePlayPause();
+      return;
+    }
+  }
   playTrackFromList([track], 0);
 }
 
@@ -1267,6 +1431,14 @@ async function openInUserBrowser(url) {
 
 $("openOriginLink").onclick = () => openInUserBrowser($("openOriginLink").dataset.url);
 function switchView(view) {
+  if (state.view === "local_search" || state.view === "bili_search") {
+    cancelSearchRequest();
+    $("stageScroll").scrollTop = 0;
+  }
+  state.search = "";
+  $("quickInput").value = "";
+  $("clearSearch").hidden = true;
+  $("searchHistory").hidden = true;
   state.view = view;
   state.sheetOpen = false;
   if (view === "recommend" && !state.recItems.length) {
@@ -1330,6 +1502,7 @@ function appendQueue(tracks, next = false) {
 
 function playTrackFromList(list, idx, ordered = false) {
   if (!list.length) return;
+  if (state.view === "local_search") rememberSearch(state.search, "local");
   collectionMode = ordered;
   updatePlayModeUI();
   state.originalQueue = list.map(track => ({ ...track }));
@@ -1722,8 +1895,15 @@ function ensureMvVideoSynced(track) {
   }
 }
 
+mvVideo.addEventListener("error", () => {
+  if (!mvVideo.error || !mvVideo.getAttribute("src") || mvVideo.dataset.tid !== state.currentTrackId) return;
+  state.mvMode = state.mvTheater = false;
+  renderSheet();
+  showToast("MV 加载失败，已切回封面。可点击「播放 MV」重试");
+});
+
 $("toggleMvBtn").onclick = () => {
-  const track = state.tracks.find((t) => t.id === state.currentTrackId);
+  const track = currentTrack();
   if (!state.mvMode && track && track.source !== "bilibili") {
     return showToast("本地音频暂无配套 MV");
   }
@@ -2879,20 +3059,102 @@ $("rpCreatePlaylist").onchange = () => {
 };
 $("rpConfirmImportBtn").onclick = confirmImportResolved;
 
-$("quickInput").addEventListener("input", (e) => {
-  state.search = e.target.value;
-  if (!looksLikeVideoInput(state.search) && state.view !== "bili_search") renderStage();
-});
-$("quickInput").addEventListener("keydown", (e) => {
-  if (e.key !== "Enter") return;
-  const raw = $("quickInput").value.trim();
+const quickInput = $("quickInput");
+function recentSearches() {
+  const history = readPreference("searchHistory");
+  return Array.isArray(history) ? history.filter(item =>
+    typeof item?.q === "string" && item.q.trim() && ["local", "bili"].includes(item.source)
+  ).slice(0, 20) : [];
+}
+
+function rememberSearch(q, source) {
+  if (!q || looksLikeVideoInput(q) || /https?:\/\//i.test(q)) return;
+  const others = recentSearches().filter(item => item.q.toLowerCase() !== q.toLowerCase());
+  writePreference("searchHistory", [{q, source}, ...others].slice(0, 20));
+}
+
+function showHistory() {
+  const list = $("historyList");
+  const entries = recentSearches();
+  $("searchHistory").hidden = !!quickInput.value.trim() || !entries.length;
+  if ($("searchHistory").hidden) return;
+  list.replaceChildren();
+  entries.forEach(({q, source}, index) => {
+    const row = document.createElement("div");
+    row.className = "history-row";
+    row.innerHTML = `<button class="history-query"><small>${source === "local" ? "曲库" : "B 站"}</small><span>${escapeHtml(q)}</span></button>
+      <button class="link-btn" title="删除这条记录">×</button>`;
+    row.firstElementChild.title = q;
+    row.firstElementChild.onclick = () => {
+      quickInput.value = q;
+      if (source === "bili") searchBilibiliMusic(q);
+      else {
+        rememberSearch(q, source);
+        updateLocalSearch();
+      }
+    };
+    row.lastElementChild.onclick = () => {
+      entries.splice(index, 1);
+      writePreference("searchHistory", entries);
+      quickInput.focus();
+      showHistory();
+    };
+    list.appendChild(row);
+  });
+}
+
+function updateLocalSearch() {
+  const q = quickInput.value.trim();
+  if (!q) {
+    if (state.view === "local_search" || state.view === "bili_search") switchView(state.searchOrigin);
+    showHistory();
+    return;
+  }
+  if (state.view === "bili_search") cancelSearchRequest();
+  enterSearch("local_search", q);
+  $("searchOnline").textContent = looksLikeVideoInput(q) ? "解析并播放 ↵" : "去 B 站搜索 ↵";
+  renderSidebar();
+  renderStage();
+}
+
+function submitSearch() {
+  const raw = quickInput.value.trim();
   if (!raw) return;
   if (looksLikeVideoInput(raw)) {
-    $("quickInput").value = "";
-    state.search = "";
+    switchView(state.searchOrigin);
     quickResolveAndPlay(raw);
   } else {
     searchBilibiliMusic(raw);
+  }
+}
+
+$("searchOnline").onclick = submitSearch;
+$("searchMore").onclick = () => {
+  if (!state.searchLoading && (state.searchHasMore || state.searchError)) fetchSearchPage();
+};
+$("clearSearch").onclick = () => {
+  quickInput.value = "";
+  quickInput.focus();
+  updateLocalSearch();
+};
+$("clearHistory").onclick = () => {
+  writePreference("searchHistory", null);
+  $("searchHistory").hidden = true;
+  quickInput.focus();
+};
+$("sideSearch").addEventListener("focusout", e => {
+  if (!$("sideSearch").contains(e.relatedTarget)) $("searchHistory").hidden = true;
+});
+quickInput.addEventListener("focus", showHistory);
+quickInput.addEventListener("click", showHistory);
+quickInput.addEventListener("input", updateLocalSearch);
+quickInput.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === "Enter") submitSearch();
+  if (e.key === "Escape") {
+    quickInput.value = "";
+    updateLocalSearch();
+    $("searchHistory").hidden = true;
   }
 });
 
@@ -2958,6 +3220,7 @@ async function deletePlaylist(pl) {
   }
   state.playlists = state.playlists.filter((p) => p.id !== pl.id);
   if (state.view === pl.id) state.view = "all";
+  if (state.searchOrigin === pl.id) state.searchOrigin = "all";
   renderAll();
   showToast("已删除歌单");
 }

@@ -1,7 +1,7 @@
 import asyncio
 import time
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -28,6 +28,49 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.request(method, "/api/" + path, **opts) as response:
             self.assertEqual(response.status, 200, await response.text())
             return await response.json()
+
+    async def test_search_pagination_combines_sources_and_reports_failures(self):
+        server = self.s
+        server.store.data["settings"]["priorityUps"] = [{"mid": 1}]
+        server.get_wbi_mixin_key = AsyncMock(return_value="test")
+        song = {"bvid": "BV1", "title": "夜航"}
+        global_result = {"data": {"result": [song], "numPages": 2}}
+        up_result = {"data": {"list": {"vlist": [song]}, "page": {"count": 25, "ps": 12}}}
+
+        def response(url, **kwargs):
+            result = up_result if "/space/" in url else global_result
+            ctx = MagicMock()
+            ctx.__aenter__.return_value.json = AsyncMock(return_value=result)
+            return ctx
+
+        http = MagicMock()
+        http.get.side_effect = response
+        server.get_http = AsyncMock(return_value=http)
+        page = await self.request("GET", "search?q=夜航&page=2")
+        self.assertTrue(page["hasMore"])
+        self.assertEqual([it["bvid"] for it in page["items"]], ["BV1"])
+        self.assertTrue(any("pn=2" in call.args[0] for call in http.get.call_args_list))
+        self.assertTrue(any("page=2" in call.args[0] for call in http.get.call_args_list))
+        up_result["data"]["page"]["count"] = 24
+        self.assertFalse((await self.request("GET", "search?q=夜航&page=2"))["hasMore"])
+        self.assertTrue((await self.request("GET", "search?q=夜航&page=1"))["hasMore"])
+        global_result = {"code": -1, "message": "offline"}
+        self.assertTrue((await self.request("GET", "search?q=夜航"))["warning"])
+        async with self.client.get("/api/search?q=other") as response:
+            self.assertEqual(response.status, 502)
+        async with self.client.get("/api/search?q=other&page=bad") as response:
+            self.assertEqual(response.status, 400)
+
+    async def test_search_challenge_is_not_the_last_page(self):
+        server = self.s
+        server.get_wbi_mixin_key = AsyncMock(return_value="test")
+        http = MagicMock()
+        http.get.return_value.__aenter__.return_value.json = AsyncMock(
+            return_value={"code": 0, "data": {"v_voucher": "challenge"}})
+        server.get_http = AsyncMock(return_value=http)
+        async with self.client.get("/api/search?q=piano&page=2") as response:
+            self.assertEqual(response.status, 502)
+            self.assertIn("验证", (await response.json())["error"])
 
     async def test_local_request_boundary(self):
         for headers in ({"Host": "example.invalid"}, {"Origin": "null"}, {"Referer": "https://example.invalid/"},
@@ -215,6 +258,31 @@ class LibraryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await response.read(), b"audio")
             self.assertEqual(info["url"], urls[1])
             server.resolve_bilibili_audio_url.assert_awaited_once()
+            self.assertFalse(server.caching_tasks)
+            self.assertEqual(server.LIBRARY_FILE.read_bytes(), original)
+            self.assertEqual(len(server.store.data["tracks"]), 3)
+
+    async def test_preview_video_resolves_first_part_without_import(self):
+        server = self.s
+        server.store.data["settings"]["buvid3"] = "test"
+        original = server.LIBRARY_FILE.read_bytes()
+
+        async def media(request):
+            return web.Response(body=b"video", content_type="video/mp4")
+
+        app = web.Application()
+        app.router.add_get("/video", media)
+        async with TestServer(app) as cdn:
+            server.resolve_bilibili_view = AsyncMock(return_value={"items": [{"cid": 123}, {"cid": 456}]})
+            server.resolve_bilibili_video_url = AsyncMock(return_value={"url": str(cdn.make_url("/video"))})
+            for cid, expected in [(0, 123), (456, 456)]:
+                async with self.client.get(f"/api/video_stream/preview_BV1234567890_{cid}?qn=16") as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(await response.read(), b"video")
+                server.resolve_bilibili_video_url.assert_awaited_with("BV1234567890", expected, target_qn=16)
+            async with self.client.get("/api/video_stream/preview_invalid_0") as response:
+                self.assertEqual(response.status, 404)
+            server.resolve_bilibili_view.assert_awaited_once()
             self.assertFalse(server.caching_tasks)
             self.assertEqual(server.LIBRARY_FILE.read_bytes(), original)
             self.assertEqual(len(server.store.data["tracks"]), 3)

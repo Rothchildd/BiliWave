@@ -132,6 +132,9 @@ html, body {
 .circle-add-btn:active { transform: scale(0.92); }
 
 .side-search {
+  position: relative;
+  z-index: 2;
+  flex-shrink: 0;
   height: 36px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.07);
@@ -149,6 +152,7 @@ html, body {
 }
 .side-search svg { width: 15px; height: 15px; color: var(--text-3); flex-shrink: 0; }
 .side-search input {
+  min-width: 0;
   width: 100%;
   border: none;
   background: transparent;
@@ -157,6 +161,45 @@ html, body {
   outline: none;
 }
 .side-search input::placeholder { color: var(--text-3); }
+#clearSearch { font-size: 18px; }
+.search-history {
+  position: absolute;
+  inset: calc(100% + 8px) -1px auto;
+  padding: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  background: #24232c;
+  box-shadow: 0 12px 32px #0006;
+}
+.history-head, .history-row, .history-query, .search-actions, .search-playlists {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.history-head { justify-content: space-between; padding: 4px 6px 8px; color: var(--text-2); font-size: 12px; }
+#historyList { max-height: min(40vh, 320px); overflow-y: auto; }
+.history-row { border-radius: 8px; padding: 0 6px; }
+.history-row:hover { background: var(--hairline); }
+.history-row .link-btn { padding: 5px; font-size: 16px; }
+.history-query {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 0;
+  border: none;
+  color: var(--text-1);
+  background: none;
+  cursor: pointer;
+}
+.history-query small { flex: none; color: var(--text-2); }
+.history-query span, .search-playlists span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.search-actions, #searchFooter { color: var(--text-2); font-size: 13px; }
+.search-playlists { flex-wrap: wrap; }
+.search-playlists:not(:empty) { margin-top: 14px; }
+.search-playlists button { max-width: 100%; }
+.search-playlists small { flex: none; color: var(--text-2); }
+#searchFooter:not([hidden]) { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 24px; }
+#searchMore[hidden] { display: none; }
+#searchMore:disabled { opacity: 0.6; cursor: wait; }
 
 .nav-group { display: flex; flex-direction: column; gap: 2px; }
 .nav-heading {
@@ -447,7 +490,9 @@ html, body {
   color: var(--accent);
   margin-bottom: 4px;
 }
+.header-left { min-width: 0; }
 .header-title {
+  overflow-wrap: anywhere;
   font-size: 36px;
   font-weight: 700;
   letter-spacing: -0.035em;
@@ -605,6 +650,45 @@ html, body {
   transition: transform 0.45s var(--spring);
 }
 .rec-card:hover .rec-thumb-wrap img { transform: scale(1.04); }
+.rec-preview {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+.rec-preview.visible { opacity: 1; }
+.rec-mv-btn {
+  position: absolute;
+  right: 10px;
+  bottom: 12px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255,255,255,0.35);
+  color: #fff;
+  background: rgba(10,10,14,0.78);
+  font: 700 12px var(--font);
+  cursor: pointer;
+}
+.rec-mv-btn:hover, .rec-mv-btn:focus-visible { background: var(--accent); }
+.rec-thumb-wrap:has(.rec-mv-btn) .rec-play-btn { right: 65px; bottom: 7px; }
+.rec-thumb-wrap:has(.rec-preview.visible)::after {
+  content: "静音预览";
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  border-radius: 6px;
+  padding: 3px 7px;
+  color: white;
+  background: rgba(10,10,14,0.8);
+  font-size: 11px;
+  pointer-events: none;
+}
+.rec-thumb-wrap:has(.rec-preview.visible) .rec-dur { visibility: hidden; }
 .rec-dur {
   position: absolute;
   left: 10px; bottom: 10px;

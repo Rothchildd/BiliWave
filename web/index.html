@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>BiliWave</title>
   <link rel="icon" type="image/png" href="/icon.png" />
-  <link rel="stylesheet" href="/style.css?v=20261224-2" />
+  <link rel="stylesheet" href="/style.css?v=20261226-2" />
 </head>
 <body>
   <!-- Deep Apple-style Fluid Ambient Mesh -->
@@ -37,9 +37,14 @@
         </button>
       </div>
 
-      <div class="side-search">
+      <div class="side-search" id="sideSearch">
         <svg viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="5.2" stroke="currentColor" stroke-width="1.6"/><path d="m13.2 13.2 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-        <input type="text" id="quickInput" placeholder="搜歌名(回车搜B站) / 贴BV号" autocomplete="off" />
+        <input type="text" id="quickInput" placeholder="搜曲库 / 回车搜 B 站 / 贴 BV" aria-label="搜索曲库、歌单或 B 站" autocomplete="off" />
+        <button class="link-btn" id="clearSearch" title="清空搜索 (Esc)" hidden>×</button>
+        <div class="search-history" id="searchHistory" hidden>
+          <div class="history-head">最近搜索<button class="link-btn" id="clearHistory">清空</button></div>
+          <div id="historyList"></div>
+        </div>
       </div>
 
       <nav class="nav-group">
@@ -192,6 +197,14 @@
           </div>
         </header>
 
+        <section id="localSearch" hidden>
+          <div class="search-actions">
+            <button class="pill-action glass pill-sm" id="searchOnline">去 B 站搜索 ↵</button>
+            <span id="localSearchHint"></span>
+          </div>
+          <div class="search-playlists" id="searchPlaylists"></div>
+        </section>
+
         <!-- Priority UPs Filter Strip -->
         <div class="up-strip" id="upStrip" style="display:none;">
           <div class="up-pills" id="upPills"></div>
@@ -207,6 +220,10 @@
         <!-- Recommend Feed Grid View -->
         <section class="recommend-section" id="recommendSection" style="display:none;">
           <div class="recommend-grid" id="recommendGrid"></div>
+          <div id="searchFooter" hidden>
+            <span id="searchStatus" role="status"></span>
+            <button class="pill-action glass" id="searchMore">加载更多</button>
+          </div>
         </section>
 
         <!-- Featured 16:9 Art Cards Shelf (No Cropped Text!) -->
@@ -718,6 +735,6 @@
       }
     }, true);
   </script>
-  <script id="playerScript" src="/app.js?v=20261224-3"></script>
+  <script id="playerScript" src="/app.js?v=20261226-2"></script>
 </body>
 </html>
